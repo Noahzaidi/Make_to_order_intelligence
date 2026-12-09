@@ -1,0 +1,281 @@
+{
+  "dataset_name": "synthetic_functional_8_rows",
+  "policy_version": "0.1.0-provisional",
+  "rules_version": "1.0.0",
+  "review_status": "verificado_sintetico",
+  "description": "Filas sintéticas independientes etiquetadas SINTETICO-* con todos los atributos explícitos para demostrar el camino RESUELTA y casos de control.",
+  "rows": [
+    {
+      "row_number": 4,
+      "item": "SINTETICO-01",
+      "sheet": "MTO_SINTETICO",
+      "expected_components": [
+        {
+          "gt_component_id": "SIN01_C1",
+          "role": "primary",
+          "evidence_keywords": [
+            "Tornillo",
+            "DIN 933"
+          ],
+          "nombre": "TORNILLO",
+          "material": "AC",
+          "calidad": "8.8",
+          "grupo_calidad": "G5",
+          "medida": "M16",
+          "longitud": "60",
+          "unidad_longitud": "mm",
+          "norma": "ISO 4017",
+          "acabado": "CINCADO",
+          "multiplicador": 1.0,
+          "cantidad_final": 120.0,
+          "expected_status": "RESUELTA",
+          "certainty": "inequivoco",
+          "source_basis": "regla_oficial",
+          "justification": "Todos los atributos obligatorios y material explícitos.",
+          "uncertain_attributes": []
+        }
+      ]
+    },
+    {
+      "row_number": 5,
+      "item": "SINTETICO-02",
+      "sheet": "MTO_SINTETICO",
+      "expected_components": [
+        {
+          "gt_component_id": "SIN02_C1",
+          "role": "primary",
+          "evidence_keywords": [
+            "BOLT",
+            "DIN 931"
+          ],
+          "nombre": "TORNILLO",
+          "material": "INOX",
+          "calidad": "A4-70",
+          "grupo_calidad": "G3",
+          "medida": "M12",
+          "longitud": "50",
+          "unidad_longitud": "mm",
+          "norma": "ISO 4014",
+          "acabado": "",
+          "multiplicador": 1.0,
+          "cantidad_final": 80.0,
+          "expected_status": "RESUELTA",
+          "certainty": "inequivoco",
+          "source_basis": "regla_oficial",
+          "justification": "Acabado vacío válido, stainless steel -> INOX.",
+          "uncertain_attributes": []
+        }
+      ]
+    },
+    {
+      "row_number": 6,
+      "item": "SINTETICO-03",
+      "sheet": "MTO_SINTETICO",
+      "expected_components": [
+        {
+          "gt_component_id": "SIN03_C1",
+          "role": "primary",
+          "evidence_keywords": [
+            "Tuerca",
+            "DIN 934"
+          ],
+          "nombre": "TUERCA",
+          "material": "AC",
+          "calidad": "8",
+          "grupo_calidad": "G8",
+          "medida": "M20",
+          "longitud": "N/A",
+          "unidad_longitud": null,
+          "norma": "ISO 4032",
+          "acabado": "GALVANIZADO EN CALIENTE",
+          "multiplicador": 1.0,
+          "cantidad_final": 200.0,
+          "expected_status": "RESUELTA",
+          "certainty": "inequivoco",
+          "source_basis": "regla_oficial",
+          "justification": "Calidad 8 (G8) válida en tuercas, longitud N/A, HDG -> GALVANIZADO EN CALIENTE.",
+          "uncertain_attributes": []
+        }
+      ]
+    },
+    {
+      "row_number": 7,
+      "item": "SINTETICO-04",
+      "sheet": "MTO_SINTETICO",
+      "expected_components": [
+        {
+          "gt_component_id": "SIN04_C1",
+          "role": "primary",
+          "evidence_keywords": [
+            "Arandela",
+            "DIN 125 A"
+          ],
+          "nombre": "ARANDELA",
+          "material": "INOX",
+          "calidad": "200HV",
+          "grupo_calidad": "G13",
+          "medida": "M16",
+          "longitud": "N/A",
+          "unidad_longitud": null,
+          "norma": "ISO 7089",
+          "acabado": "",
+          "multiplicador": 1.0,
+          "cantidad_final": 300.0,
+          "expected_status": "RESUELTA",
+          "certainty": "inequivoco",
+          "source_basis": "regla_oficial",
+          "justification": "DIN 125 A -> ISO 7089, acero inoxidable -> INOX, 200HV (G13).",
+          "uncertain_attributes": []
+        }
+      ]
+    },
+    {
+      "row_number": 8,
+      "item": "SINTETICO-05",
+      "sheet": "MTO_SINTETICO",
+      "expected_components": [
+        {
+          "gt_component_id": "SIN05_C1",
+          "role": "primary",
+          "evidence_keywords": [
+            "Tornillo",
+            "DIN 931"
+          ],
+          "nombre": "TORNILLO",
+          "material": "AC",
+          "calidad": "10.9",
+          "grupo_calidad": "G6",
+          "medida": "M16",
+          "longitud": "80",
+          "unidad_longitud": "mm",
+          "norma": "ISO 4014",
+          "acabado": "",
+          "multiplicador": 1.0,
+          "cantidad_final": 50.0,
+          "expected_status": "RESUELTA",
+          "certainty": "inequivoco",
+          "source_basis": "regla_oficial",
+          "justification": "Set con todos los atributos locales explícitos.",
+          "uncertain_attributes": []
+        },
+        {
+          "gt_component_id": "SIN05_C2",
+          "role": "secondary",
+          "evidence_keywords": [
+            "tuercas",
+            "DIN 934"
+          ],
+          "nombre": "TUERCA",
+          "material": "AC",
+          "calidad": "10",
+          "grupo_calidad": "G9",
+          "medida": "M16",
+          "longitud": "N/A",
+          "unidad_longitud": null,
+          "norma": "ISO 4032",
+          "acabado": "",
+          "multiplicador": 2.0,
+          "cantidad_final": 100.0,
+          "expected_status": "RESUELTA",
+          "certainty": "inequivoco",
+          "source_basis": "regla_oficial",
+          "justification": "2 tuercas acero DIN 934 M16 calidad 10 -> 50x2=100.",
+          "uncertain_attributes": []
+        }
+      ]
+    },
+    {
+      "row_number": 9,
+      "item": "SINTETICO-06",
+      "sheet": "MTO_SINTETICO",
+      "expected_components": [
+        {
+          "gt_component_id": "SIN06_C1",
+          "role": "primary",
+          "evidence_keywords": [
+            "STUD BOLT",
+            "A193"
+          ],
+          "nombre": "ESPARRAGO",
+          "material": "AC",
+          "calidad": "B7",
+          "grupo_calidad": null,
+          "medida": "3/4\"",
+          "longitud": "5",
+          "unidad_longitud": "\"",
+          "norma": "ASTM A193",
+          "acabado": "",
+          "multiplicador": 1.0,
+          "cantidad_final": 40.0,
+          "expected_status": "RESUELTA",
+          "certainty": "inequivoco",
+          "source_basis": "regla_oficial",
+          "justification": "Espárrago en pulgadas con unidad de longitud explícita (\").",
+          "uncertain_attributes": []
+        }
+      ]
+    },
+    {
+      "row_number": 10,
+      "item": "SINTETICO-07",
+      "sheet": "MTO_SINTETICO",
+      "expected_components": [
+        {
+          "gt_component_id": "SIN07_C1",
+          "role": "primary",
+          "evidence_keywords": [
+            "Tornillo",
+            "DIN 933"
+          ],
+          "nombre": "TORNILLO",
+          "material": null,
+          "calidad": "8",
+          "grupo_calidad": "G8",
+          "medida": "M10",
+          "longitud": "30",
+          "unidad_longitud": "mm",
+          "norma": "ISO 4017",
+          "acabado": "PAVONADO",
+          "multiplicador": 1.0,
+          "cantidad_final": 60.0,
+          "expected_status": "REVISION_MANUAL",
+          "certainty": "inequivoco",
+          "source_basis": "regla_oficial",
+          "justification": "Calidad 8 (G8) solo aplica a tuercas (RULE_VIOLATION) + material ausente.",
+          "uncertain_attributes": []
+        }
+      ]
+    },
+    {
+      "row_number": 11,
+      "item": "SINTETICO-08",
+      "sheet": "MTO_SINTETICO",
+      "expected_components": [
+        {
+          "gt_component_id": "SIN08_C1",
+          "role": "primary",
+          "evidence_keywords": [
+            "Tuerca",
+            "DIN 6923"
+          ],
+          "nombre": "TUERCA",
+          "material": "AC",
+          "calidad": "10",
+          "grupo_calidad": "G9",
+          "medida": "M12",
+          "longitud": "N/A",
+          "unidad_longitud": null,
+          "norma": "EN 1661",
+          "acabado": "DACROMET",
+          "multiplicador": 1.0,
+          "cantidad_final": 150.0,
+          "expected_status": "RESUELTA",
+          "certainty": "inequivoco",
+          "source_basis": "regla_oficial",
+          "justification": "DIN 6923 -> EN 1661, calidad 10 (G9) en tuerca, DACROMET.",
+          "uncertain_attributes": []
+        }
+      ]
+    }
+  ]
+}
