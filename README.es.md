@@ -117,7 +117,7 @@ MTO_THINKING_MODE=disabled
 ## Comandos principales
 
 ```bash
-# 1. Suite de tests unitarios y smoke test de UI sin red (0 coste API — 145 tests)
+# 1. Suite de tests unitarios y smoke test de UI sin red (0 coste API — 162 tests)
 python -m pytest -q
 
 # 2. Tests de integración en vivo contra Anthropic (requiere clave en .env)
@@ -171,7 +171,7 @@ mto-intelligence/
     generate_synthetic.py         # Generador reproducible de datasets sintéticos y benchmark
     evaluate.py                   # CLI de evaluación contra ground truth
     benchmark.py                  # CLI de benchmark real con control de presupuesto
-  tests/                          # 145 tests unitarios/UI offline + suite de integración en vivo
+  tests/                          # 162 tests unitarios/UI offline + suite de integración en vivo
   docs/
     architecture.md               # Diseño del sistema, controles de seguridad y roadmap
 ```
