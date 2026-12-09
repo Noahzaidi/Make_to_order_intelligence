@@ -42,30 +42,86 @@ _WORD_NUMBERS: dict[str, int] = {
     "SIX": 6,
 }
 
-# Regex de formatos de medida y longitud
-_METRIC_MX_L_RE = re.compile(
-    r"\bM\s*(\d+(?:[.,]\d+)?)\s*[xX×]\s*(\d+(?:[.,]\d+)?)\s*(MM|\"|''|IN|PULG|LG)?\b",
-    flags=re.IGNORECASE,
-)
-_METRIC_ONLY_RE = re.compile(r"\bM\s*(\d+(?:[.,]\d+)?)\b", flags=re.IGNORECASE)
-
+# Regex de formatos de medida y longitud (anclados con fullmatch para no truncar unidades ni segmentos)
+_NUM = r"\d+(?:[.,]\d+)?"
 # Fracciones o enteros en pulgadas, opcionalmente compuestos (ej. 7/8", 1", 1-1/4", 1 1/4")
 _INCH_VAL = r"(?:\d+\s*[- ]\s*\d+/\d+|\d+/\d+|\d+(?:[.,]\d+)?)"
-_INCH_UNIT = r"(?:\"|''|\bIN\b|\bINCH(?:ES)?\b|\bPULG(?:ADAS?)?\b)"
+_INCH_UNIT = r"(?:\"|''|IN|INCH(?:ES)?|PULG(?:ADAS?)?)"
+_LEN_UNIT = r"(?:MM|\"|''|IN|INCH(?:ES)?|PULG(?:ADAS?)?)"
 
-_IMPERIAL_X_L_RE = re.compile(
-    rf"(?P<diam>{_INCH_VAL})\s*(?P<dunit>{_INCH_UNIT})\s*[xX×]\s*"
-    rf"(?P<len>{_INCH_VAL})\s*(?P<lunit>MM|\"|''|\bIN\b|\bLG\b)?",
+_METRIC_MX_L_FULL_RE = re.compile(
+    rf"M\s*(?P<diam>{_NUM})\s*[xX×]\s*(?P<len>{_INCH_VAL})\s*"
+    rf"(?:(?P<lunit>{_LEN_UNIT})(?:\s*LG)?|(?P<lg>LG))?",
     flags=re.IGNORECASE,
 )
-_IMPERIAL_ONLY_RE = re.compile(
+_METRIC_ONLY_FULL_RE = re.compile(
+    rf"M\s*(?P<diam>{_NUM})",
+    flags=re.IGNORECASE,
+)
+_IMPERIAL_X_L_FULL_RE = re.compile(
+    rf"(?P<diam>{_INCH_VAL})\s*(?P<dunit>{_INCH_UNIT})\s*[xX×]\s*"
+    rf"(?P<len>{_INCH_VAL})\s*(?:(?P<lunit>{_LEN_UNIT})(?:\s*LG)?|(?P<lg>LG))?",
+    flags=re.IGNORECASE,
+)
+_IMPERIAL_ONLY_FULL_RE = re.compile(
     rf"(?P<diam>{_INCH_VAL})\s*(?P<dunit>{_INCH_UNIT})",
     flags=re.IGNORECASE,
 )
-
-_STANDALONE_LENGTH_RE = re.compile(
-    rf"^(?:L\s*=\s*)?(?P<len>{_INCH_VAL})\s*(?P<lunit>MM|\"|''|IN|LG)?(?:\s*LG)?$",
+_STANDALONE_LENGTH_FULL_RE = re.compile(
+    rf"(?:L\s*=\s*)?(?P<len>{_INCH_VAL})\s*(?:(?P<lunit>{_LEN_UNIT})(?:\s*LG)?|(?P<lg>LG))?",
     flags=re.IGNORECASE,
+)
+
+# Comprueba si un texto fuente contiene un MxL métrico genuinamente sin unidad ni tercer segmento
+_UNITLESS_MXL_IN_TEXT_RE = re.compile(
+    r"(?<![A-Za-z0-9])M\s*(\d+(?:[.,]\d+)?)\s*[xX×]\s*(\d+(?:[.,]\d+)?)"
+    r"(?![A-Za-z0-9.,/\"'×\-])"
+    r"(?!\s*(?:[xX×]|\"|''|(?:MM|CM|DM|KM|M|IN|INCH(?:ES)?|PULG(?:ADAS?)?|FT)\b))",
+    flags=re.IGNORECASE,
+)
+
+# Expresión completa de multiplicidad (anclada con fullmatch; rechaza M20, DIN 934, 8.8, 20 mm, 2H)
+_WORD_NUM_PATTERN = "|".join(sorted(_WORD_NUMBERS.keys(), key=len, reverse=True))
+_MULTIPLICITY_FULL_RE = re.compile(
+    rf"(?:(?:C/W|W/|WITH|CON|X|×)\s*)?"
+    rf"(?:(?P<num>\d+)|(?P<word>{_WORD_NUM_PATTERN}))"
+    rf"(?:\s*(?:X|×|UDS?\.?|PCS?\.?|EA\.?|PIEZAS?|PZAS?\.?))?"
+    rf"(?:\s+(?:HEX\.?|HEXAGONAL(?:ES)?|FLAT|PLANA(?:S)?|LOCK|AUTOBLOCANTE(?:S)?|ALLEN|CILINDRIC[OA]S?))*"
+    rf"(?:\s+(?:THREADED\s+RODS?|VARILLAS?\s+ROSCADAS?|STUD\s+BOLTS?|STUDS?|ESPARRAGOS?|"
+    rf"TORNILLOS?|SCREWS?|BOLTS?|TUERCAS?|NUTS?|ARANDELAS?|WASHERS?))?",
+    flags=re.IGNORECASE,
+)
+
+# Indicadores adicionales de recubrimiento/acabado fuera de los alias del catálogo oficial
+_EXTRA_COATING_PATTERNS: tuple[str, ...] = (
+    r"GALVANIZAD[OA]S?",
+    r"GALVANIZED",
+    r"HOT[\s\-]+DIP(?:PED)?",
+    r"ELECTROZINCAD[OA]S?",
+    r"ZINC[\s\-]+(?:PLATED|COATED|FLAKE)",
+    r"YELLOW\s+ZINC",
+    r"BLACK\s+OXIDE",
+    r"PHOSPHAT(?:ED|ING)",
+    r"CROMATAD[OA]S?",
+    r"CROMAD[OA]S?",
+    r"NIQUELAD[OA]S?",
+    r"NICKEL[\s\-]+PLATED",
+    r"CADMI(?:UM|AD[OA]S?)",
+    r"PTFE",
+    r"TEFLON",
+    r"XYLAN",
+    r"SHERARDIZ(?:ED|AD[OA]S?)",
+    r"DELTA[\s\-]?TONE",
+    r"DELTA[\s\-]?PROTEKT",
+    r"EPOX[IY]",
+    r"PINTAD[OA]S?",
+    r"PASIVAD[OA]S?",
+    r"PASSIVATED",
+    r"BRUNID[OA]S?",
+    r"TROPICALIZAD[OA]S?",
+    r"BICROMATIZAD[OA]S?",
+    r"PLATED",
+    r"COATED",
 )
 
 
@@ -285,6 +341,21 @@ def normalize_acabado(literal: str, rules: dict[str, Any]) -> tuple[Optional[str
     return None, f"unrecognized_acabado({clean})"
 
 
+def detect_finish_mentions(
+    text: str,
+    rules: dict[str, Any],
+) -> list[tuple[int, int, str]]:
+    """Detecta menciones literales de acabados/recubrimientos en un texto (en coordenadas normalizadas sin tildes)."""
+    if not text or not text.strip():
+        return []
+    upper = strip_accents_upper(text)
+    aliases: dict[str, str] = rules.get("acabado", {}).get("aliases", {})
+    alias_patterns = [re.escape(k) for k in sorted(aliases.keys(), key=len, reverse=True)]
+    combined = "|".join(alias_patterns + list(_EXTRA_COATING_PATTERNS))
+    pattern = re.compile(rf"(?<![A-Za-z0-9/\-])(?:{combined})(?![A-Za-z0-9/\-])")
+    return [(m.start(), m.end(), m.group(0)) for m in pattern.finditer(upper)]
+
+
 # --- 6 y 7. Medida y Longitud ---
 
 def _canonicalize_inch(diam: str) -> str:
@@ -294,40 +365,77 @@ def _canonicalize_inch(diam: str) -> str:
     return f'{d}"'
 
 
-def parse_medida_literal(literal: str) -> tuple[Optional[str], Optional[str], Optional[str], str]:
-    """Parsea un literal de medida (opcionalmente con longitud embebida como M20x90 o 7/8\" X 130 LG).
+def _canonicalize_length_value(val: str) -> str:
+    v = _clean_space(val)
+    if "/" in v:
+        v = re.sub(r"\s*/\s*", "/", v)
+        v = re.sub(r"\s*-\s*", "-", v)
+        return v
+    return _normalize_decimal(v)
 
+
+def _canonicalize_length_unit(raw_unit: Optional[str]) -> Optional[str]:
+    u = (raw_unit or "").strip().upper()
+    if not u:
+        return None
+    if u == "MM":
+        return "mm"
+    if u in {'"', "''", "IN", "INCH", "INCHES", "PULG", "PULGADA", "PULGADAS"}:
+        return '"'
+    return None
+
+
+def _strip_outer_dim_punct(text: str) -> str:
+    # No eliminar comillas (" o '') porque representan pulgadas
+    return _clean_space(text).strip(",;:()")
+
+
+def _has_unitless_metric_mxl_in_text(text: str, medida_val: str, longitud_val: str) -> bool:
+    """Comprueba si el texto fuente contiene un MxL métrico completo sin unidad ni tercer segmento."""
+    if not text or not medida_val.startswith("M") or "/" in longitud_val:
+        return False
+    for m in _UNITLESS_MXL_IN_TEXT_RE.finditer(text):
+        diam = f"M{_normalize_decimal(m.group(1))}"
+        length = _normalize_decimal(m.group(2))
+        if diam == medida_val and length == longitud_val:
+            return True
+    return False
+
+
+def parse_medida_literal(literal: str) -> tuple[Optional[str], Optional[str], Optional[str], str]:
+    """Parsea un literal completo de medida (opcionalmente con longitud embebida como M20x90 o 7/8\" X 130 LG).
+
+    Usa coincidencias ancladas (fullmatch) para no descartar silenciosamente unidades ni segmentos extra
+    (p. ej. 'M12 x 2\"', 'M12x1.75x60 mm', 'M12x50 cm').
     Devuelve (medida, longitud_num, unidad_longitud_explicita, formato).
     """
-    s = _clean_space(literal)
+    s = _strip_outer_dim_punct(literal)
     if not s:
         return None, None, None, "empty"
 
     # 1. Métrica con longitud (MxL)
-    m = _METRIC_MX_L_RE.search(s)
+    m = _METRIC_MX_L_FULL_RE.fullmatch(s)
     if m:
-        diam = f"M{_normalize_decimal(m.group(1))}"
-        length_val = _normalize_decimal(m.group(2))
-        raw_u = (m.group(3) or "").upper()
-        unit = "mm" if raw_u == "MM" else ('"' if raw_u in {'"', "''", "IN", "PULG"} else None)
+        diam = f"M{_normalize_decimal(m.group('diam'))}"
+        length_val = _canonicalize_length_value(m.group("len"))
+        unit = _canonicalize_length_unit(m.group("lunit"))
         return diam, length_val, unit, "metric_mxl"
 
     # 2. Pulgadas con longitud (7/8" X 130 LG)
-    m = _IMPERIAL_X_L_RE.search(s)
+    m = _IMPERIAL_X_L_FULL_RE.fullmatch(s)
     if m:
         diam = _canonicalize_inch(m.group("diam"))
-        length_val = _normalize_decimal(m.group("len"))
-        raw_u = (m.group("lunit") or "").upper()
-        unit = "mm" if raw_u == "MM" else ('"' if raw_u in {'"', "''", "IN"} else None)
+        length_val = _canonicalize_length_value(m.group("len"))
+        unit = _canonicalize_length_unit(m.group("lunit"))
         return diam, length_val, unit, "imperial_xl"
 
     # 3. Solo métrica (M16)
-    m = _METRIC_ONLY_RE.search(s)
+    m = _METRIC_ONLY_FULL_RE.fullmatch(s)
     if m:
-        return f"M{_normalize_decimal(m.group(1))}", None, None, "metric_only"
+        return f"M{_normalize_decimal(m.group('diam'))}", None, None, "metric_only"
 
     # 4. Solo pulgadas (7/8", 1")
-    m = _IMPERIAL_ONLY_RE.search(s)
+    m = _IMPERIAL_ONLY_FULL_RE.fullmatch(s)
     if m:
         return _canonicalize_inch(m.group("diam")), None, None, "imperial_only"
 
@@ -335,8 +443,8 @@ def parse_medida_literal(literal: str) -> tuple[Optional[str], Optional[str], Op
 
 
 def parse_longitud_literal(literal: str) -> tuple[Optional[str], Optional[str], str]:
-    """Parsea un literal de longitud independiente (ej. '130 LG', '90', '40 mm', '5\"', 'M20x90')."""
-    s = _clean_space(literal)
+    """Parsea un literal completo de longitud (ej. '130 LG', '90', '40 mm', '5\"', 'M20x90')."""
+    s = _strip_outer_dim_punct(literal)
     if not s:
         return None, None, "empty"
 
@@ -345,23 +453,15 @@ def parse_longitud_literal(literal: str) -> tuple[Optional[str], Optional[str], 
     if embedded_len is not None:
         return embedded_len, embedded_unit, f"from_{fmt}"
 
-    m = _STANDALONE_LENGTH_RE.match(s)
+    m = _STANDALONE_LENGTH_FULL_RE.fullmatch(s)
     if m:
-        val = _normalize_decimal(m.group("len"))
-        raw_u = (m.group("lunit") or "").upper()
-        if raw_u == "MM":
+        val = _canonicalize_length_value(m.group("len"))
+        unit = _canonicalize_length_unit(m.group("lunit"))
+        if unit == "mm":
             return val, "mm", "explicit_mm"
-        if raw_u in {'"', "''", "IN"}:
+        if unit == '"':
             return val, '"', "explicit_inch"
         return val, None, "unitless"
-
-    # Fallback: buscar patrón '<num> mm' o '<num> LG' dentro de un fragmento
-    m_inner = re.search(r"(\d+(?:[.,]\d+)?)\s*(MM|\"|''|IN|LG)\b", s, flags=re.IGNORECASE)
-    if m_inner:
-        val = _normalize_decimal(m_inner.group(1))
-        raw_u = m_inner.group(2).upper()
-        unit = "mm" if raw_u == "MM" else ('"' if raw_u in {'"', "''", "IN"} else None)
-        return val, unit, "inner_match"
 
     return None, None, f"unrecognized_longitud({s})"
 
@@ -369,23 +469,25 @@ def parse_longitud_literal(literal: str) -> tuple[Optional[str], Optional[str], 
 # --- Multiplicidad ---
 
 def parse_multiplicity_literal(literal: str) -> tuple[Optional[float], str]:
-    """Extrae multiplicador numérico positivo de un literal explícito (ej. '2', 'W/2', '1', 'dos')."""
-    s = _clean_space(strip_accents_upper(literal))
+    """Extrae multiplicador entero positivo de una expresión completa de multiplicidad (ej. '2', 'W/2', '1', 'dos')."""
+    s = _clean_space(strip_accents_upper(literal)).strip(",;:")
     if not s:
         return None, "empty"
 
-    # Quitar prefijos comunes W/, C/W, CON, WITH, X
-    cleaned = re.sub(r"^(?:C/W|W/|WITH|CON|X)\s*", "", s).strip()
-    m_num = re.search(r"(\d+(?:[.,]\d+)?)", cleaned)
-    if m_num:
-        val = float(m_num.group(1).replace(",", "."))
+    m = _MULTIPLICITY_FULL_RE.fullmatch(s)
+    if not m:
+        return None, f"unparseable_multiplicity({literal})"
+
+    if m.group("num") is not None:
+        val = int(m.group("num"))
         if val > 0:
-            return val, f"explicit_numeric({literal}->{val:g})"
+            return float(val), f"explicit_numeric({literal}->{val})"
         return None, f"non_positive_multiplicity({literal})"
 
-    for word, num in _WORD_NUMBERS.items():
-        if re.search(rf"\b{word}\b", cleaned):
-            return float(num), f"explicit_word({literal}->{num})"
+    word = m.group("word")
+    if word and word in _WORD_NUMBERS:
+        num = _WORD_NUMBERS[word]
+        return float(num), f"explicit_word({literal}->{num})"
 
     return None, f"unparseable_multiplicity({literal})"
 
@@ -430,6 +532,56 @@ def _filter_evidences_for_component(
     return verified_direct, verified_ambiguous, unverified
 
 
+def _find_unclaimed_finish_mentions(
+    row: SourceRow,
+    extraction: RowExtractionResult,
+    rules: dict[str, Any],
+) -> list[str]:
+    """Devuelve menciones de acabado en las celdas de la fila no reclamadas por ninguna evidencia verificada."""
+    col_texts = {
+        "DESCRIPCION": row.descripcion or "",
+        "MATERIAL": row.material_col or "",
+        "MEDIDA": row.medida_col or "",
+    }
+    claimed_spans_by_col: dict[str, list[tuple[int, int]]] = {c: [] for c in col_texts}
+    claimed_literals_by_col: dict[str, set[str]] = {c: set() for c in col_texts}
+
+    def _register_ev(ev: Evidence) -> None:
+        if ev.verified is False or ev.column not in col_texts:
+            return
+        text = col_texts[ev.column]
+        if ev.start_offset is not None and ev.end_offset is not None:
+            s_norm = len(strip_accents_upper(text[: ev.start_offset]))
+            e_norm = len(strip_accents_upper(text[: ev.end_offset]))
+            claimed_spans_by_col[ev.column].append((s_norm, e_norm))
+        else:
+            claimed_literals_by_col[ev.column].add(strip_accents_upper(ev.literal.strip()))
+
+    for ev in extraction.row_level_attributes.get("acabado", []):
+        _register_ev(ev)
+    for comp in extraction.components:
+        for ev in comp.attributes.get("acabado", []):
+            _register_ev(ev)
+
+    unclaimed: list[str] = []
+    for col, text in col_texts.items():
+        if not text:
+            continue
+        for m_start, m_end, m_val in detect_finish_mentions(text, rules):
+            covered = any(
+                m_start < e_end and e_start < m_end
+                for e_start, e_end in claimed_spans_by_col[col]
+            )
+            if not covered and claimed_literals_by_col[col]:
+                covered = any(
+                    m_val in lit or lit in m_val
+                    for lit in claimed_literals_by_col[col]
+                )
+            if not covered:
+                unclaimed.append(f"{col}:{m_val}")
+    return unclaimed
+
+
 def normalize_row_components(
     row: SourceRow,
     extraction: RowExtractionResult,
@@ -446,9 +598,10 @@ def normalize_row_components(
 
     is_single = len(extraction.components) == 1
     normalized_list: list[NormalizedComponent] = []
-    # Guardar metadatos temporales por componente para el paso de extrapolación de medida
+    # Guardar metadatos temporales por componente para extrapolación de medida y detección de conflictos de longitud
     explicit_medida_indices: list[int] = []
-    embedded_lengths: dict[int, tuple[Optional[str], Optional[str], str]] = {}
+    embedded_lengths: dict[int, list[tuple[Optional[str], Optional[str], str]]] = {}
+    unclaimed_row_finishes = _find_unclaimed_finish_mentions(row, extraction, rules)
     full_source_context = f"{row.descripcion} | {row.material_col} | {row.medida_col}"
 
     for idx, raw_comp in enumerate(extraction.components):
@@ -811,6 +964,7 @@ def normalize_row_components(
                         rule_ref="SPEC-FIN-01",
                     )
                 )
+        omitted_finish_detected = False
         if len(acabado_parsed) == 1:
             acabado_val = next(iter(acabado_parsed))
         elif len(acabado_parsed) > 1:
@@ -840,15 +994,36 @@ def normalize_row_components(
             acabado_val = None
             acabado_notes.append(f"policy.acabado_global_en_set({acabado_policy.get('action')})")
         elif not direct and not ambig and not unver:
-            # Ausencia real verificada = vacío válido ("")
-            acabado_val = ""
-            acabado_notes.append("SPEC-FIN-01 (ausencia real = vacío válido)")
+            # Verificar que no existan menciones de acabado omitidas en el span del componente ni en la fila
+            span_finishes = [m_val for _, _, m_val in detect_finish_mentions(raw_comp.component_span, rules)]
+            omitted_mentions = sorted(set(span_finishes + unclaimed_row_finishes))
+            if omitted_mentions:
+                omitted_finish_detected = True
+                acabado_val = None
+                acabado_notes.append(f"omitted_finish_detected({omitted_mentions})")
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                        attribute="acabado",
+                        message=(
+                            "Posible acabado/recubrimiento presente en origen no extraído "
+                            f"({omitted_mentions}); no se asume sin acabado."
+                        ),
+                        rule_ref="SPEC-FIN-01 / GATE-EVID-01",
+                    )
+                )
+            else:
+                # Ausencia real verificada = vacío válido ("")
+                acabado_val = ""
+                acabado_notes.append("SPEC-FIN-01 (ausencia real = vacío válido)")
 
         traces.append(
             TraceStep(
                 attribute="acabado",
                 raw_literals=[e.literal for e in direct + ambig],
-                evidence_verified=(not unver) if (direct or ambig) else True,
+                evidence_verified=(
+                    (not unver) if (direct or ambig) else (not omitted_finish_detected)
+                ),
                 rule_or_policy="; ".join(acabado_notes) or "SPEC-FIN-01",
                 normalized_value=acabado_val,
             )
@@ -878,8 +1053,8 @@ def normalize_row_components(
             medida_notes.append(f"{m_fmt}:{ev.literal}->{m_diam}")
             if m_diam is not None:
                 medida_parsed.add(m_diam)
-                if m_len is not None and idx not in embedded_lengths:
-                    embedded_lengths[idx] = (m_len, m_lunit, m_fmt)
+                if m_len is not None:
+                    embedded_lengths.setdefault(idx, []).append((m_len, m_lunit, m_fmt))
             else:
                 reasons.append(
                     ReviewReason(
@@ -955,9 +1130,8 @@ def normalize_row_components(
                         )
                     )
 
-            # También incorporar longitud embebida en la medida directa del componente (ej. M20x90)
-            if idx in embedded_lengths:
-                elv, elu, efmt = embedded_lengths[idx]
+            # Incorporar TODAS las longitudes embebidas en las medidas directas del componente (detecta conflictos)
+            for elv, elu, efmt in embedded_lengths.get(idx, []):
                 if elv is not None:
                     len_candidates.append((elv, elu, efmt))
                     len_notes.append(f"embedded_{efmt}:{elv}{elu or ''}")
@@ -994,9 +1168,11 @@ def normalize_row_components(
                         )
                     )
                 else:
-                    longitud_val = next(iter(unique_vals))
+                    candidate_len = next(iter(unique_vals))
                     explicit_units = {lu for _, lu, _ in len_candidates if lu is not None}
                     if len(explicit_units) > 1:
+                        longitud_val = None
+                        unidad_longitud = None
                         reasons.append(
                             ReviewReason(
                                 code=ReviewReasonCode.CONFLICTING_EVIDENCE,
@@ -1006,14 +1182,24 @@ def normalize_row_components(
                             )
                         )
                     elif len(explicit_units) == 1:
+                        longitud_val = candidate_len
                         unidad_longitud = next(iter(explicit_units))
                     else:
+                        longitud_val = candidate_len
                         # Longitud sin unidad explícita -> aplicar políticas §4
                         is_metric_comp = bool(medida_val and medida_val.startswith("M"))
                         is_imperial_comp = bool(medida_val and medida_val.endswith('"'))
                         has_mxl_source = bool(
-                            _METRIC_MX_L_RE.search(row.descripcion)
-                            or _METRIC_MX_L_RE.search(row.medida_col)
+                            is_metric_comp
+                            and medida_val is not None
+                            and (
+                                _has_unitless_metric_mxl_in_text(
+                                    row.descripcion, medida_val, longitud_val
+                                )
+                                or _has_unitless_metric_mxl_in_text(
+                                    row.medida_col, medida_val, longitud_val
+                                )
+                            )
                         )
                         if is_metric_comp and has_mxl_source:
                             metric_pol = policies.get("longitud_sin_unidad_metrica", {})
@@ -1085,15 +1271,15 @@ def normalize_row_components(
 
         if raw_comp.multiplicity_literal:
             if (
-                raw_comp.multiplicity_evidence is not None
-                and raw_comp.multiplicity_evidence.verified is False
+                raw_comp.multiplicity_evidence is None
+                or raw_comp.multiplicity_evidence.verified is not True
             ):
                 reasons.append(
                     ReviewReason(
                         code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
                         attribute="cantidad_final",
                         message=(
-                            "Multiplicidad no verificada en origen: "
+                            "Multiplicidad no verificada o no ligada al componente en origen: "
                             f"'{raw_comp.multiplicity_literal}'."
                         ),
                         rule_ref="GATE-EVID-01",
@@ -1135,7 +1321,13 @@ def normalize_row_components(
                     )
                 )
 
-        if row.quantity is not None and row.quantity > 0 and multiplicador is not None:
+        if (
+            not row.ingestion_errors
+            and row.quantity is not None
+            and row.quantity > 0
+            and row.unit is not None
+            and multiplicador is not None
+        ):
             cantidad_final = row.quantity * multiplicador
 
         traces.append(
@@ -1145,8 +1337,11 @@ def normalize_row_components(
                     [raw_comp.multiplicity_literal] if raw_comp.multiplicity_literal else []
                 ),
                 evidence_verified=(
-                    raw_comp.multiplicity_evidence.verified
-                    if raw_comp.multiplicity_evidence is not None
+                    bool(
+                        raw_comp.multiplicity_evidence is not None
+                        and raw_comp.multiplicity_evidence.verified is True
+                    )
+                    if raw_comp.multiplicity_literal
                     else True
                 ),
                 rule_or_policy=qty_note or "GATE-QTY-01",

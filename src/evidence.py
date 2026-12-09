@@ -11,12 +11,13 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter
-from typing import Any
+from typing import Any, Optional
 
 from src.schemas import (
     ATTRIBUTE_NAMES,
     Evidence,
     EvidenceScope,
+    RawComponent,
     RowExtractionResult,
     SourceRow,
 )
@@ -149,6 +150,126 @@ def verify_single_evidence(row: SourceRow, ev: Evidence) -> Evidence:
     return ev
 
 
+_LENGTH_UNIT_FOLLOW_RE = re.compile(
+    r"^\s*(?:MM|CM|M\b|IN\b|INCH(?:ES)?\b|PULG(?:ADAS?)?\b|LG\b|\"|''|FT\b)",
+    flags=re.IGNORECASE,
+)
+_DISALLOWED_PRECEDING_TOKEN_RE = re.compile(
+    r"(?:\bM|\bDIN(?:\s+EN)?|\bISO|\bEN|\bASTM|\bASME|\bMSS\s+SP|"
+    r"\bGR\.?|\bGRADE|\bGRADO|\bCL\.?|\bCLASS|\bCLASE|\bCALIDAD|\bQUALITY|"
+    r"(?:M\s*\d+(?:[.,]\d+)?|\d+\s*(?:\"|''))\s*[xX×])\s+$",
+    flags=re.IGNORECASE,
+)
+_PRE_SPAN_GAP_ALLOWED_RE = re.compile(
+    r"^[\s,;:+\-/×xX]*(?:UDS?\.?|PCS?\.?|EA\.?)?[\s,;:+\-/×xX]*$",
+    flags=re.IGNORECASE,
+)
+_INSIDE_SPAN_LEAD_ALLOWED_RE = re.compile(
+    r"^[\s,;:+\-]*(?:C/W|W/|WITH|CON|Y|AND|PLUS|\+)?[\s,;:+\-]*$",
+    flags=re.IGNORECASE,
+)
+_FOLLOWING_COMPONENT_NOUN_RE = re.compile(
+    r"^[\s×xX/\-]*(?:UDS?\.?|PCS?\.?|EA\.?|"
+    r"HEX\.?|HEXAGONAL(?:ES)?|FLAT|PLANA(?:S)?|LOCK|AUTOBLOCANTE(?:S)?|ALLEN|CILINDRIC[OA]S?|"
+    r"THREADED\s+RODS?|VARILLAS?\s+ROSCADAS?|STUD\s+BOLTS?|STUDS?|ESPARRAGOS?|"
+    r"TORNILLOS?|SCREWS?|BOLTS?|TUERCAS?|NUTS?|ARANDELAS?|WASHERS?)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def verify_multiplicity_evidence(row: SourceRow, comp: RawComponent) -> Optional[Evidence]:
+    """Verifica que multiplicity_evidence es un token completo y ligado al componente (no dígitos de M20, DIN 934 o 2H)."""
+    ev = comp.multiplicity_evidence
+    if ev is None:
+        return None
+
+    col_text = _get_column_text(row, ev.column)
+    if not ev.literal or not ev.literal.strip() or not col_text:
+        ev.verified = False
+        ev.verification_note = "empty_or_missing_multiplicity_source"
+        return ev
+
+    # La multiplicidad de componentes dentro de un set proviene de la columna donde está mencionado el componente
+    if ev.column != comp.span_column:
+        ev.verified = False
+        ev.verification_note = f"multiplicity_column_mismatch({ev.column}!={comp.span_column})"
+        return ev
+
+    raw_matches = _find_all_occurrences(col_text, ev.literal)
+    if not raw_matches:
+        ev.verified = False
+        ev.verification_note = f"literal_not_found_in_{ev.column}"
+        return ev
+
+    span_matches = _find_all_occurrences(col_text, comp.component_span)
+    valid_matches: list[tuple[int, int]] = []
+
+    for m_start, m_end in raw_matches:
+        if m_start < 0:
+            continue
+
+        # 1. Límites de token estrictos: no incrustado dentro de M20, DIN934, 8.8, 7/8", 2H ni seguido de unidad de longitud
+        if m_start > 0:
+            prev_ch = col_text[m_start - 1]
+            if prev_ch.isalnum() or prev_ch in ".-":
+                continue
+            if prev_ch == "/":
+                # Permitir exclusivamente prefijo 'W/' o 'C/W/' inmediatamente antes del dígito
+                prefix_ctx = col_text[max(0, m_start - 4) : m_start].upper()
+                if not (prefix_ctx.endswith("W/") and (len(prefix_ctx) == 2 or not prefix_ctx[-3].isalnum())):
+                    continue
+            if _DISALLOWED_PRECEDING_TOKEN_RE.search(col_text[:m_start]):
+                continue
+        if m_end < len(col_text):
+            next_ch = col_text[m_end]
+            if next_ch.isalnum() or next_ch in "./\"'×-":
+                continue
+            if _LENGTH_UNIT_FOLLOW_RE.match(col_text[m_end:]):
+                continue
+
+        # 2. Ligazón contextual al componente: precede inmediatamente a component_span
+        #    o aparece al inicio de component_span / justo antes del sustantivo del componente.
+        tied = False
+        for s_start, s_end in span_matches:
+            if s_start < 0:
+                continue
+            # Caso A: precede inmediatamente al span del componente (ej. 'W/2' antes de 'HEX. NUT...')
+            if m_end <= s_start and (s_start - m_end) <= 12:
+                gap = col_text[m_end:s_start]
+                if _PRE_SPAN_GAP_ALLOWED_RE.match(gap):
+                    tied = True
+                    break
+            # Caso B: dentro del span del componente, al inicio o seguido de sustantivo de componente
+            if s_start <= m_start and m_end <= s_end:
+                lead = col_text[s_start:m_start]
+                tail = col_text[m_end:s_end]
+                if _INSIDE_SPAN_LEAD_ALLOWED_RE.match(lead):
+                    tied = True
+                    break
+                if _FOLLOWING_COMPONENT_NOUN_RE.match(tail):
+                    # Exigir conector o límite limpio antes (no 'x 2' tras un diámetro como 'M12 x 2')
+                    if not re.search(r"(?:M\s*\d+|\")\s*[xX×]\s*$", lead, flags=re.IGNORECASE):
+                        tied = True
+                        break
+
+        if tied:
+            valid_matches.append((m_start, m_end))
+
+    if not valid_matches:
+        ev.verified = False
+        ev.verification_note = "multiplicity_not_tied_to_component_or_inside_token"
+        return ev
+
+    ev.verified = True
+    if len(valid_matches) == 1:
+        ev.start_offset, ev.end_offset = valid_matches[0]
+        ev.verification_note = "multiplicity_context_verified"
+    else:
+        ev.start_offset, ev.end_offset = valid_matches[0]
+        ev.verification_note = f"multiplicity_multiple_tied({len(valid_matches)})"
+    return ev
+
+
 def verify_row_extraction(
     row: SourceRow,
     extraction: RowExtractionResult,
@@ -189,11 +310,16 @@ def verify_row_extraction(
                     comp.ambiguity_codes.append("span_not_found")
 
         if comp.multiplicity_evidence is not None:
-            verify_single_evidence(row, comp.multiplicity_evidence)
+            verify_multiplicity_evidence(row, comp)
             me = comp.multiplicity_evidence
             if me.verified and me.start_offset is not None and me.end_offset is not None:
                 mkey = (me.column, me.start_offset, me.end_offset)
                 claimed_multiplicity_locs.setdefault(mkey, []).append(comp.component_id)
+            else:
+                raw_m = _find_all_occurrences(_get_column_text(row, me.column), me.literal)
+                if len(raw_m) == 1 and raw_m[0][0] >= 0:
+                    mkey = (me.column, raw_m[0][0], raw_m[0][1])
+                    claimed_multiplicity_locs.setdefault(mkey, []).append(comp.component_id)
 
         for attr in ATTRIBUTE_NAMES:
             for ev in comp.attributes.get(attr, []):

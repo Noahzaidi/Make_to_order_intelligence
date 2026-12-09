@@ -184,22 +184,72 @@ def _make_source_id(sheet: str, row_number: int, row_index: int) -> str:
     return f"{safe_sheet}_R{row_number:04d}_{digest}"
 
 
+DEFAULT_MAX_ROWS = 50_000
+DEFAULT_MAX_COLS = 100
+DEFAULT_MAX_CELLS = 2_000_000
+
+
+def _validate_worksheet_limits(
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    *,
+    max_rows: int,
+    max_cols: int,
+    max_cells: int,
+) -> None:
+    """Valida dimensiones declaradas de la hoja antes de iterar celdas para evitar agotamiento de memoria."""
+    declared_rows = ws.max_row
+    declared_cols = ws.max_column
+    if declared_rows is not None and declared_rows > max_rows:
+        raise IngestionError(
+            f"La hoja '{ws.title}' excede el límite máximo de filas permitido "
+            f"({declared_rows:,} > {max_rows:,})."
+        )
+    if declared_cols is not None and declared_cols > max_cols:
+        raise IngestionError(
+            f"La hoja '{ws.title}' excede el límite máximo de columnas permitido "
+            f"({declared_cols:,} > {max_cols:,})."
+        )
+    if (
+        declared_rows is not None
+        and declared_cols is not None
+        and (declared_rows * declared_cols) > max_cells
+    ):
+        raise IngestionError(
+            f"La hoja '{ws.title}' excede el límite máximo de celdas permitido "
+            f"({declared_rows * declared_cols:,} > {max_cells:,})."
+        )
+
+
 def ingest_excel(
     source: Union[str, Path, bytes, BinaryIO],
     sheet_name: Optional[str] = None,
     max_header_scan_rows: int = 30,
+    max_rows: int = DEFAULT_MAX_ROWS,
+    max_cols: int = DEFAULT_MAX_COLS,
+    max_cells: int = DEFAULT_MAX_CELLS,
 ) -> IngestionResult:
-    """Importa un Excel MTO, detecta cabecera y devuelve SourceRow ordenadas."""
-    if isinstance(source, (str, Path)):
-        wb = openpyxl.load_workbook(source, data_only=True)
-        wb_formulas = openpyxl.load_workbook(source, data_only=False)
-    elif isinstance(source, bytes):
-        wb = openpyxl.load_workbook(io.BytesIO(source), data_only=True)
-        wb_formulas = openpyxl.load_workbook(io.BytesIO(source), data_only=False)
-    else:
-        raw_bytes = source.read()
-        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
-        wb_formulas = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=False)
+    """Importa un Excel MTO, detecta cabecera y devuelve SourceRow ordenadas.
+
+    Usa modo read_only y aplica límites estrictos de filas, columnas y celdas
+    antes y durante la iteración para evitar agotamiento de memoria con hojas
+    malformadas o excesivamente dispersas.
+    """
+    import zipfile
+    from openpyxl.utils.exceptions import InvalidFileException
+
+    try:
+        if isinstance(source, (str, Path)):
+            wb = openpyxl.load_workbook(source, data_only=True, read_only=True)
+            wb_formulas = openpyxl.load_workbook(source, data_only=False, read_only=True)
+        elif isinstance(source, bytes):
+            wb = openpyxl.load_workbook(io.BytesIO(source), data_only=True, read_only=True)
+            wb_formulas = openpyxl.load_workbook(io.BytesIO(source), data_only=False, read_only=True)
+        else:
+            raw_bytes = source.read()
+            wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
+            wb_formulas = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=False, read_only=True)
+    except (zipfile.BadZipFile, InvalidFileException, KeyError) as exc:
+        raise IngestionError(f"El archivo no es un libro Excel (.xlsx) válido: {exc}") from exc
 
     try:
         if sheet_name is not None:
@@ -216,21 +266,47 @@ def ingest_excel(
             ws = wb[target_title]
             ws_formulas = wb_formulas[target_title]
 
+        _validate_worksheet_limits(ws, max_rows=max_rows, max_cols=max_cols, max_cells=max_cells)
+        _validate_worksheet_limits(
+            ws_formulas, max_rows=max_rows, max_cols=max_cols, max_cells=max_cells
+        )
+
         best_row_num: Optional[int] = None
         best_mapping: dict[str, int] = {}
         best_raw_headers: list[str] = []
         partial_candidates: list[tuple[int, dict[str, int]]] = []
 
-        val_rows = list(ws.iter_rows(values_only=True))
-        raw_formula_rows = list(ws_formulas.iter_rows(values_only=True))
+        # Iterar en streaming acotando filas, columnas y celdas totales (protección si falta <dimension>)
+        from itertools import zip_longest
+
+        val_iter = ws.iter_rows(min_row=1, min_col=1, values_only=True)
+        raw_iter = ws_formulas.iter_rows(min_row=1, min_col=1, values_only=True)
+
         all_rows: list[tuple[Any, ...]] = []
-        for r_idx, v_row in enumerate(val_rows):
-            f_row = raw_formula_rows[r_idx] if r_idx < len(raw_formula_rows) else ()
+        total_cells_seen = 0
+        for row_idx_1, (v_row, f_row) in enumerate(zip_longest(val_iter, raw_iter, fillvalue=()), start=1):
+            if row_idx_1 > max_rows:
+                raise IngestionError(
+                    f"La hoja '{ws.title}' excede el límite máximo de filas permitido (> {max_rows:,})."
+                )
+            row_width = max(len(v_row), len(f_row))
+            if row_width > max_cols:
+                raise IngestionError(
+                    f"La hoja '{ws.title}' excede el límite máximo de columnas permitido "
+                    f"({row_width:,} > {max_cols:,})."
+                )
+            total_cells_seen += row_width
+            if total_cells_seen > max_cells:
+                raise IngestionError(
+                    f"La hoja '{ws.title}' excede el límite máximo de celdas permitido "
+                    f"(> {max_cells:,})."
+                )
             merged = tuple(
-                v if v is not None else (f_row[c_idx] if c_idx < len(f_row) else None)
-                for c_idx, v in enumerate(v_row)
+                (v_row[c_idx] if c_idx < len(v_row) and v_row[c_idx] is not None else (f_row[c_idx] if c_idx < len(f_row) else None))
+                for c_idx in range(row_width)
             )
             all_rows.append(merged)
+
         for idx, row_vals in enumerate(all_rows[:max_header_scan_rows], start=1):
             mapping = _match_header_row(row_vals)
             if mapping:

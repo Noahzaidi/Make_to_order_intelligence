@@ -41,6 +41,21 @@ EDITABLE_FIELDS: tuple[str, ...] = (
     "multiplicador",
 )
 
+# Unidades físicas de conteo normalizadas válidas producidas por la ingesta
+_VALID_NORMALIZED_COUNT_UNITS: set[str] = {"ud", "uds", "sets"}
+
+# Campos editables cuya modificación puede resolver un bloqueo previo sobre un atributo concreto
+_REASON_ATTR_FIELDS: dict[str, tuple[str, ...]] = {
+    "nombre": ("nombre",),
+    "material": ("material",),
+    "calidad": ("calidad", "nombre"),
+    "medida": ("medida",),
+    "longitud": ("longitud", "unidad_longitud", "nombre"),
+    "norma": ("norma",),
+    "acabado": ("acabado",),
+    "cantidad_final": ("multiplicador",),
+}
+
 
 def _has_reason_for_attr(reasons: list[ReviewReason], attribute: str) -> bool:
     return any(r.attribute == attribute for r in reasons)
@@ -284,8 +299,24 @@ def evaluate_policy_gate(
             )
         )
 
-    # 8. Cantidad final válida (> 0)
-    if component.cantidad_final is None or component.cantidad_final <= 0:
+    # 8. Cantidad final válida (> 0) y unidad física de conteo válida
+    if (
+        component.unidad is None
+        or component.unidad.strip().lower() not in _VALID_NORMALIZED_COUNT_UNITS
+    ):
+        if not _has_reason_for_attr(reasons, "cantidad_final"):
+            _add_reason(
+                ReviewReason(
+                    code=ReviewReasonCode.INVALID_QUANTITY,
+                    attribute="cantidad_final",
+                    message=(
+                        "Unidad física ausente o incompatible con conteo de unidades/conjuntos "
+                        f"('{component.unidad}'); bloqueado por control de ingesta."
+                    ),
+                    rule_ref="GATE-ING-01",
+                )
+            )
+    elif component.cantidad_final is None or component.cantidad_final <= 0:
         if not _has_reason_for_attr(reasons, "cantidad_final"):
             _add_reason(
                 ReviewReason(
@@ -335,6 +366,8 @@ def apply_human_edit_and_revalidate(
 ) -> NormalizedComponent:
     """Aplica edición humana sobre una copia, renormaliza, revalida por Policy Gate y registra auditoría.
 
+    Preserva bloqueos de ingesta (GATE-ING-01), bloqueos estructurales a nivel de fila
+    (attribute=None) y bloqueos previos en atributos no modificados por la edición.
     No modifica el snapshot automático original.
     """
     if not author.strip():
@@ -347,9 +380,9 @@ def apply_human_edit_and_revalidate(
     before_state["status"] = updated.status.value
     before_state["cantidad_final"] = updated.cantidad_final
 
-    # Al editar manualmente, limpiamos motivos previos sobre atributos corregidos o confirmados
-    # y reevaluamos desde cero con las mismas reglas duras y políticas.
-    updated.review_reasons = []
+    prior_reasons = list(updated.review_reasons)
+    has_ingestion_blocker = any(r.rule_ref == "GATE-ING-01" for r in prior_reasons)
+    edit_errors: list[ReviewReason] = []
 
     if "nombre" in edits:
         raw_n = (edits["nombre"] or "").strip()
@@ -431,7 +464,7 @@ def apply_human_edit_and_revalidate(
                 if m_val <= 0:
                     updated.multiplicador = m_val
                     updated.cantidad_final = None
-                    updated.review_reasons.append(
+                    edit_errors.append(
                         ReviewReason(
                             code=ReviewReasonCode.INVALID_QUANTITY,
                             attribute="cantidad_final",
@@ -440,18 +473,48 @@ def apply_human_edit_and_revalidate(
                     )
                 else:
                     updated.multiplicador = m_val
-                    if updated.cantidad_original is not None and updated.cantidad_original > 0:
+                    has_valid_unit = (
+                        updated.unidad is not None
+                        and updated.unidad.strip().lower() in _VALID_NORMALIZED_COUNT_UNITS
+                    )
+                    if (
+                        not has_ingestion_blocker
+                        and has_valid_unit
+                        and updated.cantidad_original is not None
+                        and updated.cantidad_original > 0
+                    ):
                         updated.cantidad_final = updated.cantidad_original * m_val
+                    else:
+                        updated.cantidad_final = None
             except ValueError:
                 updated.multiplicador = None
                 updated.cantidad_final = None
-                updated.review_reasons.append(
+                edit_errors.append(
                     ReviewReason(
                         code=ReviewReasonCode.INVALID_QUANTITY,
                         attribute="cantidad_final",
                         message=f"Multiplicador inválido: '{raw_mult}'.",
                     )
                 )
+
+    # Preservar bloqueos de ingesta, de composición a nivel de fila y de atributos no modificados
+    preserved_reasons: list[ReviewReason] = []
+    for r in prior_reasons:
+        if r.rule_ref == "GATE-ING-01" or r.attribute is None:
+            preserved_reasons.append(r)
+            continue
+        if (
+            r.attribute == "calidad"
+            and r.code == ReviewReasonCode.MISSING_SOURCE_DATA
+            and allow_missing_quality_exception
+            and reason.strip()
+        ):
+            continue
+        mapped_fields = _REASON_ATTR_FIELDS.get(r.attribute, ())
+        if not mapped_fields or all(getattr(updated, f) == before_state[f] for f in mapped_fields):
+            preserved_reasons.append(r)
+
+    updated.review_reasons = preserved_reasons + edit_errors
 
     evaluate_policy_gate(
         updated,
