@@ -163,3 +163,69 @@ def test_missing_dimension_enforces_row_col_cell_and_sparse_far_cell_limits() ->
     )
     with pytest.raises(IngestionError, match="filas"):
         ingest_excel(sparse_far)
+
+
+def test_truncated_declared_dimension_imports_all_actual_rows_and_enforces_limits() -> None:
+    import re
+
+    base = _make_xlsx_bytes(
+        [
+            ["ITEM", "DESCRIPCION", "CANT.", "UD"],
+            ["1", "Tornillo DIN 933 M10x40", 10, "uds"],
+            ["2", "Tuerca DIN 934 M10", 20, "uds"],
+        ]
+    )
+    # Workbook has 3 actual rows (header + 2 data rows) but declares <dimension ref="A1:D2" />
+    truncated = _rewrite_sheet1_xml(
+        base,
+        lambda xml: re.sub(r"<dimension\b[^>]*/>", '<dimension ref="A1:D2" />', xml),
+    )
+    res = ingest_excel(truncated)
+    assert len(res.rows) == 2
+    assert [r.item for r in res.rows] == ["1", "2"]
+    assert [r.row_number for r in res.rows] == [2, 3]
+
+    # Actual row count (3) must still be enforced even when declared dimension claims only 2 rows
+    with pytest.raises(IngestionError, match="filas"):
+        ingest_excel(truncated, max_rows=2)
+
+
+def test_shared_strings_archive_expansion_rejected_before_openpyxl_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import zipfile
+
+    base = _make_xlsx_bytes(
+        [
+            ["ITEM", "DESCRIPCION", "CANT.", "UD"],
+            ["1", "Tornillo DIN 933 M10x40", 10, "uds"],
+        ]
+    )
+    # Inject a highly compressible >2M-char xl/sharedStrings.xml (~10-16 KB compressed archive)
+    big_shared = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1">'
+        "<si><t>" + ("A" * 2_200_000) + "</t></si></sst>"
+    ).encode("utf-8")
+    in_buf = io.BytesIO(base)
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(in_buf, "r") as zin, zipfile.ZipFile(
+        out_buf, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
+        for item in zin.infolist():
+            zout.writestr(item, zin.read(item.filename))
+        zout.writestr("xl/sharedStrings.xml", big_shared)
+    bomb = out_buf.getvalue()
+    assert len(bomb) < 25_000
+
+    # Ensure openpyxl.load_workbook is NEVER reached before archive expansion limits reject the file
+    def _must_not_load(*args, **kwargs):
+        raise AssertionError("openpyxl.load_workbook should not be called on oversized archive")
+
+    monkeypatch.setattr(openpyxl, "load_workbook", _must_not_load)
+
+    with pytest.raises(IngestionError, match="sharedStrings|expansión|descomprimido"):
+        ingest_excel(bomb, max_cells=8)
+
+    with pytest.raises(IngestionError, match="sharedStrings|expansión|descomprimido"):
+        ingest_excel(bomb)

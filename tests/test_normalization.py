@@ -934,3 +934,174 @@ def test_conflicting_embedded_lengths_trigger_conflict_and_block_approval() -> N
         r.code == ReviewReasonCode.CONFLICTING_EVIDENCE and r.attribute == "longitud"
         for r in comps_u[0].review_reasons
     )
+
+
+def test_partial_coating_extraction_blocks_incomplete_specification() -> None:
+    # 1. Source has 'zincado PTFE', extractor extracts only 'zincado' -> MUST block, never RESUELTA as CINCADO
+    row = SourceRow(
+        source_id="FIN_PARTIAL_1",
+        row_index=0,
+        sheet="MTO",
+        row_number=50,
+        item="FP1",
+        descripcion="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, zincado PTFE",
+        material_col="acero",
+        medida_col="M12x50",
+        quantity=30.0,
+        unit="uds",
+    )
+    llm_partial = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, zincado PTFE",
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo hexagonal")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", "M12 x 50 mm")],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                    acabado=[_ev("DESCRIPCION", "zincado")],
+                ),
+            )
+        ]
+    )
+    _, comps = _run_deterministic(row, llm_partial)
+    c = comps[0]
+    assert c.acabado is None
+    assert c.status == ComponentStatus.REVISION_MANUAL
+    assert any(
+        r.code == ReviewReasonCode.EXTRACTION_UNCERTAIN and r.attribute == "acabado"
+        for r in c.review_reasons
+    )
+    acabado_trace = next(t for t in c.trace if t.attribute == "acabado")
+    assert acabado_trace.evidence_verified is False
+
+    # 2. If extractor bundles compound 'zincado PTFE' as one literal -> also rejected (not silently mapped to CINCADO)
+    llm_bundled = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, zincado PTFE",
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo hexagonal")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", "M12 x 50 mm")],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                    acabado=[_ev("DESCRIPCION", "zincado PTFE")],
+                ),
+            )
+        ]
+    )
+    _, comps_b = _run_deterministic(row, llm_bundled)
+    assert comps_b[0].acabado is None
+    assert comps_b[0].status == ComponentStatus.REVISION_MANUAL
+
+    # 3. Same canonical finish repeated in MATERIAL column ('acero zincado') does NOT cause false positive
+    row_repeat = SourceRow(
+        source_id="FIN_REPEAT_OK",
+        row_index=1,
+        sheet="MTO",
+        row_number=51,
+        item="FP2",
+        descripcion="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, zincado",
+        material_col="acero zincado",
+        medida_col="M12x50",
+        quantity=30.0,
+        unit="uds",
+    )
+    llm_repeat = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, zincado",
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo hexagonal")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", "M12 x 50 mm")],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                    acabado=[_ev("DESCRIPCION", "zincado")],
+                ),
+            )
+        ]
+    )
+    _, comps_rep = _run_deterministic(row_repeat, llm_repeat)
+    assert comps_rep[0].acabado == "CINCADO"
+    assert comps_rep[0].status == ComponentStatus.RESUELTA
+
+
+def test_hyphenated_coatings_detected_when_omitted_and_normalized_when_extracted() -> None:
+    from src.normalization import detect_finish_mentions
+
+    assert [m[2] for m in detect_finish_mentions("Bolt M12x50 hot-dip-galvanized", RULES)] == [
+        "HOT-DIP-GALVANIZED"
+    ]
+    assert [m[2] for m in detect_finish_mentions("Bolt M12x50 ptfe-coated", RULES)] == [
+        "PTFE",
+        "COATED",
+    ]
+    assert [m[2] for m in detect_finish_mentions("Bolt M12x50 zinc-plated", RULES)] == [
+        "ZINC-PLATED"
+    ]
+    # Ensure part codes like BL-01 or grade A4-70 do not false-positive
+    assert detect_finish_mentions("Bolt A4-70 BL-01 M12x50", RULES) == []
+
+    # End-to-end 1: hot-dip-galvanized omitted -> blocked, NEVER approved as uncoated ''
+    row = SourceRow(
+        source_id="FIN_HYPH_1",
+        row_index=0,
+        sheet="MTO",
+        row_number=60,
+        item="FH1",
+        descripcion="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, hot-dip-galvanized",
+        material_col="acero",
+        medida_col="M12x50",
+        quantity=40.0,
+        unit="uds",
+    )
+    llm_omit = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, hot-dip-galvanized",
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo hexagonal")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", "M12 x 50 mm")],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                    acabado=[],
+                ),
+            )
+        ]
+    )
+    _, comps = _run_deterministic(row, llm_omit)
+    assert comps[0].acabado is None
+    assert comps[0].status == ComponentStatus.REVISION_MANUAL
+    assert any(
+        r.code == ReviewReasonCode.EXTRACTION_UNCERTAIN and r.attribute == "acabado"
+        for r in comps[0].review_reasons
+    )
+
+    # End-to-end 2: hot-dip-galvanized extracted -> normalizes to GALVANIZADO EN CALIENTE and resolves
+    llm_ok = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, hot-dip-galvanized",
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo hexagonal")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", "M12 x 50 mm")],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                    acabado=[_ev("DESCRIPCION", "hot-dip-galvanized")],
+                ),
+            )
+        ]
+    )
+    _, comps_ok = _run_deterministic(row, llm_ok)
+    assert comps_ok[0].acabado == "GALVANIZADO EN CALIENTE"
+    assert comps_ok[0].status == ComponentStatus.RESUELTA

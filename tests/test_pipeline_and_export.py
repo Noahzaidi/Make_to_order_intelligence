@@ -449,3 +449,123 @@ def test_benchmark_fails_fast_on_unpriced_model_and_halts_on_unmeasured_cost(tmp
     assert report["cost"]["estimated_cost_usd"] is None
     assert report["stopped_reason"] is not None
     assert "medición de coste" in report["stopped_reason"].lower()
+
+
+def test_human_edit_rejects_nonfinite_multipliers_and_overflow_quantities(tmp_path: Path) -> None:
+    from src.validation import evaluate_policy_gate
+
+    xlsx = _make_xlsx(
+        [
+            ["ITEM", "DESCRIPCION", "MATERIAL", "MEDIDA", "CANT.", "UD"],
+            ["NF-1", "Tornillo acero DIN 933 M10x40 mm, 8.8", "acero", "M10x40", 10, "uds"],
+        ]
+    )
+
+    def handler(row: SourceRow) -> LLMRowExtraction:
+        return LLMRowExtraction(
+            components=[
+                LLMRawComponent(
+                    component_span="Tornillo acero DIN 933 M10x40 mm, 8.8",
+                    role="primary",
+                    attributes=LLMRawAttributes(
+                        nombre=[_ev("DESCRIPCION", "Tornillo")],
+                        material=[_ev("DESCRIPCION", "acero")],
+                        norma=[_ev("DESCRIPCION", "DIN 933")],
+                        medida=[_ev("DESCRIPCION", "M10x40 mm")],
+                        calidad=[_ev("DESCRIPCION", "8.8")],
+                    ),
+                )
+            ]
+        )
+
+    _, res = run_pipeline_from_excel(xlsx, extractor=FakeExtractor(handler), runs_dir=tmp_path)
+    base_comp = res.components[0]
+    assert base_comp.status == ComponentStatus.RESUELTA
+
+    for bad_mult in ("nan", "NaN", "inf", "-inf", "1e309", float("nan"), float("inf"), "1e308", True):
+        edited = apply_human_edit_and_revalidate(
+            base_comp,
+            {"multiplicador": bad_mult},
+            author="comprador_local",
+            reason=f"Prueba de multiplicador no finito: {bad_mult}",
+            rules=RULES,
+            policy=POLICY,
+        )
+        assert edited.status == ComponentStatus.REVISION_MANUAL, f"Falló rechazo para {bad_mult!r}"
+        assert edited.cantidad_final is None
+        assert any(
+            r.code == ReviewReasonCode.INVALID_QUANTITY and r.attribute == "cantidad_final"
+            for r in edited.review_reasons
+        )
+
+    # Policy Gate must also independently reject nonfinite cantidad_final / multiplicador
+    for bad_qty in (float("nan"), float("inf")):
+        corrupted = base_comp.model_copy(deep=True)
+        corrupted.cantidad_final = bad_qty
+        corrupted.review_reasons = []
+        evaluate_policy_gate(corrupted, RULES, POLICY)
+        assert corrupted.status == ComponentStatus.REVISION_MANUAL
+
+
+def test_benchmark_halts_when_usage_goes_missing_after_first_batch(tmp_path: Path) -> None:
+    from scripts.benchmark import run_benchmark
+    from src.extraction import adapt_llm_extraction
+
+    xlsx_path = tmp_path / "bench6.xlsx"
+    xlsx_path.write_bytes(
+        _make_xlsx(
+            [
+                ["ITEM", "DESCRIPCION", "MATERIAL", "MEDIDA", "CANT.", "UD"],
+                ["1", "Tornillo acero DIN 933 M10x40 mm, 8.8", "acero", "M10x40", 10, "uds"],
+                ["2", "Tornillo acero DIN 933 M10x40 mm, 8.8", "acero", "M10x40", 10, "uds"],
+                ["3", "Tornillo acero DIN 933 M10x40 mm, 8.8", "acero", "M10x40", 10, "uds"],
+                ["4", "Tornillo acero DIN 933 M10x40 mm, 8.8", "acero", "M10x40", 10, "uds"],
+                ["5", "Tornillo acero DIN 933 M10x40 mm, 8.8", "acero", "M10x40", 10, "uds"],
+                ["6", "Tornillo acero DIN 933 M10x40 mm, 8.8", "acero", "M10x40", 10, "uds"],
+            ]
+        )
+    )
+
+    calls = 0
+
+    def drop_usage_after_batch1(row: SourceRow):
+        nonlocal calls
+        calls += 1
+        llm_out = LLMRowExtraction(
+            components=[
+                LLMRawComponent(
+                    component_span="Tornillo acero DIN 933 M10x40 mm, 8.8",
+                    role="primary",
+                    attributes=LLMRawAttributes(
+                        nombre=[_ev("DESCRIPCION", "Tornillo")],
+                        material=[_ev("DESCRIPCION", "acero")],
+                        norma=[_ev("DESCRIPCION", "DIN 933")],
+                        medida=[_ev("DESCRIPCION", "M10x40 mm")],
+                        calidad=[_ev("DESCRIPCION", "8.8")],
+                    ),
+                )
+            ]
+        )
+        # Batch 1 (calls 1-2) reports real tokens; Batch 2 (calls 3-4) drops usage to 0
+        if calls <= 2:
+            return adapt_llm_extraction(row, llm_out, input_tokens=400, output_tokens=120)
+        return adapt_llm_extraction(row, llm_out, input_tokens=0, output_tokens=0)
+
+    report = run_benchmark(
+        rows=6,
+        dataset_path=xlsx_path,
+        batch_size=2,
+        concurrency=1,
+        max_budget_usd=5.0,
+        model_id="claude-haiku-5-5",
+        output_dir=tmp_path / "out_batch2",
+        extractor=FakeExtractor(drop_usage_after_batch1),
+    )
+    # Batch 1 (rows 1-2) ran with usage; Batch 2 (rows 3-4) missed usage -> Batch 3 (rows 5-6) NEVER runs
+    assert calls == 4
+    assert report["rows_attempted"] == 4
+    assert report["completed_target_rows"] is False
+    assert report["cost"]["measured"] is False
+    assert report["cost"]["estimated_cost_usd"] is None
+    assert report["stopped_reason"] is not None
+    assert "[2:4]" in report["stopped_reason"]
