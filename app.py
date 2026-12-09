@@ -11,6 +11,7 @@ Tres vistas en español:
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Optional
@@ -41,23 +42,65 @@ from src.schemas import (
 )
 from src.validation import apply_human_edit_and_revalidate, update_set_readiness
 
-st.set_page_config(
-    page_title="MTO Intelligence · Normalización de Tornillería",
-    page_icon="🔩",
-    layout="wide",
-)
+def compute_upload_fingerprint(name: str, content: bytes) -> str:
+    """Devuelve una huella determinista nombre + SHA-256 del contenido binario."""
+    digest = hashlib.sha256(content).hexdigest()
+    return f"{name}:{digest}"
 
-# --- Estado de sesión ---
-if "ingestion_result" not in st.session_state:
-    st.session_state.ingestion_result = None
-if "input_name" not in st.session_state:
-    st.session_state.input_name = None
-if "auto_run_result" not in st.session_state:
-    st.session_state.auto_run_result = None  # Snapshot automático inmutable en memoria
-if "working_run_result" not in st.session_state:
-    st.session_state.working_run_result = None  # Copia editable para el comprador
-if "last_eval_report" not in st.session_state:
-    st.session_state.last_eval_report = None
+
+def _reset_derived_state(state: Any = None) -> None:
+    target = st.session_state if state is None else state
+    target["auto_run_result"] = None
+    target["working_run_result"] = None
+    target["last_eval_report"] = None
+
+
+def _init_session_state() -> None:
+    defaults: dict[str, Any] = {
+        "ingestion_result": None,
+        "input_name": None,
+        "input_fingerprint": None,
+        "last_uploaded_fingerprint": None,
+        "auto_run_result": None,  # Snapshot automático inmutable en memoria
+        "working_run_result": None,  # Copia editable para el comprador
+        "last_eval_report": None,
+    }
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
+
+
+def sync_uploaded_workbook(
+    state: Any,
+    uploaded_name: Optional[str],
+    uploaded_bytes: Optional[bytes],
+    *,
+    ingest_fn: Any = ingest_excel,
+) -> Optional[str]:
+    """Sincroniza una carga de archivo con el estado de sesión usando huella de contenido.
+
+    Si el usuario sube un fichero con el mismo nombre pero distinto contenido, o un fichero
+    inválido, reinicia ingestion_result y todo el estado derivado ANTES de ingerir.
+    Devuelve el mensaje de error si la ingesta falla, o None en caso contrario.
+    """
+    if uploaded_name is None or uploaded_bytes is None:
+        state["last_uploaded_fingerprint"] = None
+        return None
+
+    fingerprint = compute_upload_fingerprint(uploaded_name, uploaded_bytes)
+    if state.get("last_uploaded_fingerprint") == fingerprint:
+        return None
+
+    state["ingestion_result"] = None
+    state["input_name"] = uploaded_name
+    state["input_fingerprint"] = fingerprint
+    state["last_uploaded_fingerprint"] = fingerprint
+    _reset_derived_state(state)
+    try:
+        state["ingestion_result"] = ingest_fn(uploaded_bytes)
+    except (IngestionError, ValueError, OSError) as exc:
+        return str(exc)
+    return None
 
 
 rules_cfg = load_rules()
@@ -144,36 +187,39 @@ def _render_tab_procesamiento(model_id: str, concurrency: int) -> None:
 
         if st.button("Cargar ejemplo sintético (8 filas)", disabled=not synth_path.exists()):
             try:
-                st.session_state.ingestion_result = ingest_excel(synth_path)
+                raw_bytes = synth_path.read_bytes()
+                st.session_state.ingestion_result = None
+                _reset_derived_state()
+                st.session_state.ingestion_result = ingest_excel(raw_bytes)
                 st.session_state.input_name = f"{synth_path.name} [SINTÉTICO]"
-                st.session_state.auto_run_result = None
-                st.session_state.working_run_result = None
-                st.session_state.last_eval_report = None
+                st.session_state.input_fingerprint = compute_upload_fingerprint(
+                    st.session_state.input_name, raw_bytes
+                )
             except IngestionError as exc:
                 st.error(str(exc))
 
         if priv_path.exists():
             if st.button("Cargar MTO local privado"):
                 try:
-                    st.session_state.ingestion_result = ingest_excel(priv_path)
+                    raw_bytes = priv_path.read_bytes()
+                    st.session_state.ingestion_result = None
+                    _reset_derived_state()
+                    st.session_state.ingestion_result = ingest_excel(raw_bytes)
                     st.session_state.input_name = priv_path.name
-                    st.session_state.auto_run_result = None
-                    st.session_state.working_run_result = None
-                    st.session_state.last_eval_report = None
+                    st.session_state.input_fingerprint = compute_upload_fingerprint(
+                        priv_path.name, raw_bytes
+                    )
                 except IngestionError as exc:
                     st.error(str(exc))
 
-    if uploaded is not None:
-        if st.session_state.input_name != uploaded.name:
-            try:
-                st.session_state.ingestion_result = ingest_excel(uploaded.getvalue())
-                st.session_state.input_name = uploaded.name
-                st.session_state.auto_run_result = None
-                st.session_state.working_run_result = None
-                st.session_state.last_eval_report = None
-            except IngestionError as exc:
-                st.error(f"Error de ingesta: {exc}")
-                return
+    upload_err = sync_uploaded_workbook(
+        st.session_state,
+        uploaded.name if uploaded is not None else None,
+        uploaded.getvalue() if uploaded is not None else None,
+    )
+    if upload_err is not None:
+        st.error(f"Error de ingesta: {upload_err}")
+        return
 
     ing: Optional[IngestionResult] = st.session_state.ingestion_result
     if ing is None:
@@ -777,6 +823,12 @@ def load_ground_truth_bytes(raw: bytes):
 
 
 def main() -> None:
+    st.set_page_config(
+        page_title="MTO Intelligence · Normalización de Tornillería",
+        page_icon="🔩",
+        layout="wide",
+    )
+    _init_session_state()
     model_id, concurrency = _render_sidebar()
     tab1, tab2, tab3 = st.tabs(
         ["1. Procesamiento", "2. Materiales y revisión", "3. Evaluación"]

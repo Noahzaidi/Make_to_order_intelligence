@@ -374,13 +374,15 @@ def evaluate_run(
                 "en disco; la evaluación exige medir el snapshot previo a revisión humana."
             )
 
-    # Indexar componentes predichos por (sheet, row_number) o row_number
-    preds_by_row: dict[int, list[NormalizedComponent]] = {}
+    # Indexar componentes predichos por (sheet, row_number) para evitar colisiones entre hojas
+    # y usar pop() al consumirlos para impedir dobles conteos.
+    preds_by_row: dict[tuple[str, int], list[NormalizedComponent]] = {}
     for comp in run_result.components:
-        preds_by_row.setdefault(comp.row_number, []).append(comp)
+        key = (comp.sheet, comp.row_number)
+        preds_by_row.setdefault(key, []).append(comp)
 
-    failed_row_numbers = {
-        inc.row_number
+    failed_row_keys = {
+        (inc.sheet, inc.row_number)
         for inc in run_result.row_incidents
         if inc.code.value == "EXTRACTION_FAILED"
     }
@@ -412,7 +414,8 @@ def evaluate_run(
     mismatches: list[PairMismatch] = []
 
     for gt_row in ground_truth.rows:
-        pred_list = preds_by_row.get(gt_row.row_number, [])
+        row_key = (gt_row.sheet, gt_row.row_number)
+        pred_list = preds_by_row.pop(row_key, [])
         total_expected += len(gt_row.expected_components)
         total_predicted += len(pred_list)
 
@@ -433,7 +436,7 @@ def evaluate_run(
                     gt_component_id=om.gt_component_id,
                     pred_component_id=None,
                     kind="omitted",
-                    detail=f"Componente esperado omitido: {om.nombre} ({om.gt_component_id})",
+                    detail=f"Componente esperado omitido ({gt_row.sheet}!{gt_row.row_number}): {om.nombre} ({om.gt_component_id})",
                 )
             )
 
@@ -448,7 +451,7 @@ def evaluate_run(
                         gt_component_id=None,
                         pred_component_id=ex.component_id,
                         kind="critical_false_approval",
-                        detail=f"Componente EXTRA aprobado automáticamente: {ex.nombre} ({ex.component_id})",
+                        detail=f"Componente EXTRA aprobado automáticamente ({gt_row.sheet}!{gt_row.row_number}): {ex.nombre} ({ex.component_id})",
                     )
                 )
             else:
@@ -459,7 +462,7 @@ def evaluate_run(
                         gt_component_id=None,
                         pred_component_id=ex.component_id,
                         kind="extra",
-                        detail=f"Componente EXTRA en revisión: {ex.nombre} ({ex.component_id})",
+                        detail=f"Componente EXTRA en revisión ({gt_row.sheet}!{gt_row.row_number}): {ex.nombre} ({ex.component_id})",
                     )
                 )
 
@@ -467,7 +470,7 @@ def evaluate_run(
             len(omitted) == 0
             and len(extras) == 0
             and len(gt_row.expected_components) > 0
-            and gt_row.row_number not in failed_row_numbers
+            and row_key not in failed_row_keys
         )
 
         for gt_c, pr_c in pairs:
@@ -559,6 +562,43 @@ def evaluate_run(
         if row_all_ok_auto:
             rows_correctly_automated += 1
 
+    # Contabilizar cualquier predicción residual en hojas/filas que no existan en el ground truth
+    for (u_sheet, u_row_num), unmatched_list in sorted(preds_by_row.items()):
+        total_predicted += len(unmatched_list)
+        total_extras += len(unmatched_list)
+        for ex in unmatched_list:
+            if ex.status == ComponentStatus.RESUELTA:
+                total_auto_approved += 1
+                incorrect_auto_approved += 1
+                mismatches.append(
+                    PairMismatch(
+                        row_number=u_row_num,
+                        item=ex.item,
+                        gt_component_id=None,
+                        pred_component_id=ex.component_id,
+                        kind="critical_false_approval",
+                        detail=(
+                            f"Componente EXTRA en fila no presente en ground truth "
+                            f"({u_sheet}!{u_row_num}) aprobado automáticamente: "
+                            f"{ex.nombre} ({ex.component_id})"
+                        ),
+                    )
+                )
+            else:
+                mismatches.append(
+                    PairMismatch(
+                        row_number=u_row_num,
+                        item=ex.item,
+                        gt_component_id=None,
+                        pred_component_id=ex.component_id,
+                        kind="extra",
+                        detail=(
+                            f"Componente EXTRA en fila no presente en ground truth "
+                            f"({u_sheet}!{u_row_num}): {ex.nombre} ({ex.component_id})"
+                        ),
+                    )
+                )
+
     # Construcción de métricas finales
     row_auto_metric = MetricValue.from_counts(rows_correctly_automated, total_rows)
     approval_prec = MetricValue.from_counts(correct_auto_approved, total_auto_approved)
@@ -614,7 +654,7 @@ def evaluate_run(
         aligned_pairs=total_aligned,
         omitted_components=total_omitted,
         extra_components=total_extras,
-        failed_rows=len(failed_row_numbers),
+        failed_rows=len(failed_row_keys),
         total_auto_approved=total_auto_approved,
         total_expected_resolvable=total_expected_resolvable,
         row_correct_automation=row_auto_metric,

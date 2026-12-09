@@ -27,8 +27,9 @@ from src.config_loader import (
     load_policy,
     load_pricing,
     load_rules,
+    resolve_model_pricing,
 )
-from src.extraction import AnthropicExtractor
+from src.extraction import AnthropicExtractor, Extractor
 from src.ingestion import ingest_excel
 from src.pipeline import run_pipeline_from_rows
 from src.schemas import TokenUsage
@@ -43,18 +44,29 @@ def run_benchmark(
     batch_size: int = 50,
     seed: int = 20261209,
     output_dir: Optional[Path] = None,
+    dataset_path: Optional[Path] = None,
+    extractor: Optional[Extractor] = None,
+    pricing: Optional[dict] = None,
 ) -> dict:
     """Ejecuta el benchmark por lotes controlando presupuesto acumulado tras cada lote."""
-    resolved_model = model_id or get_llm_model()
-    pricing = load_pricing()
+    resolved_model = model_id or (extractor.model_id if extractor is not None else get_llm_model())
+    pricing_cfg = pricing if pricing is not None else load_pricing()
+    if max_budget_usd <= 0:
+        raise ValueError(f"max_budget_usd debe ser positivo (> 0), recibido: {max_budget_usd}")
+    if resolve_model_pricing(resolved_model, pricing_cfg) is None:
+        raise ValueError(
+            f"El modelo '{resolved_model}' no tiene tarifa configurada en config/pricing.yaml; "
+            "se requiere tarifa válida antes de iniciar el benchmark para garantizar el tope de presupuesto."
+        )
+
     rules = load_rules()
     policy = load_policy()
 
-    dataset_path = generate_benchmark_dataset(n_rows=rows, seed=seed)
-    ing = ingest_excel(dataset_path)
+    resolved_dataset_path = dataset_path or generate_benchmark_dataset(n_rows=rows, seed=seed)
+    ing = ingest_excel(resolved_dataset_path)
     all_rows = ing.rows[:rows]
 
-    extractor = AnthropicExtractor(
+    ext = extractor or AnthropicExtractor(
         model_id=resolved_model,
         use_prompt_caching=False,  # sin caché de resultados
     )
@@ -78,11 +90,11 @@ def run_benchmark(
         batch = all_rows[start_idx : start_idx + batch_size]
         run_res = run_pipeline_from_rows(
             batch,
-            input_name=f"{dataset_path.name}[{start_idx}:{start_idx + len(batch)}]",
-            extractor=extractor,
+            input_name=f"{resolved_dataset_path.name}[{start_idx}:{start_idx + len(batch)}]",
+            extractor=ext,
             rules=rules,
             policy=policy,
-            pricing=pricing,
+            pricing=pricing_cfg,
             concurrency=concurrency,
             save_snapshot=False,
         )
@@ -104,15 +116,19 @@ def run_benchmark(
             cumulative_tokens,
             model_id=resolved_model,
             rows_attempted=rows_attempted,
-            pricing=pricing,
+            pricing=pricing_cfg,
         )
         elapsed = time.perf_counter() - t0
         rpm = (rows_attempted / elapsed * 60.0) if elapsed > 0 else 0.0
-        cost_usd = cost_so_far.estimated_cost_usd or 0.0
+        cost_display = (
+            f"${cost_so_far.estimated_cost_usd:.4f} USD"
+            if cost_so_far.measured and cost_so_far.estimated_cost_usd is not None
+            else "NO_MEDIDO"
+        )
         print(
             f"[Benchmark] {rows_attempted}/{len(all_rows)} filas | "
             f"ok={rows_succeeded} fail={rows_failed} | "
-            f"{rpm:.1f} filas/min | coste_est=${cost_usd:.4f} USD"
+            f"{rpm:.1f} filas/min | coste_est={cost_display}"
         )
 
         if run_res.rows_succeeded == 0:
@@ -126,10 +142,18 @@ def run_benchmark(
         else:
             consecutive_failed_batches = 0
 
-        # Control de presupuesto explícito para proteger el tope configurado
-        if cost_so_far.measured and cost_usd >= max_budget_usd:
+        # Control de presupuesto explícito: detener si la medición de coste deja de estar disponible
+        # tras procesar filas con éxito o si se alcanza el tope configurado.
+        if rows_succeeded > 0 and (not cost_so_far.measured or cost_so_far.estimated_cost_usd is None):
             stopped_reason = (
-                f"Detenido por tope de presupuesto ({cost_usd:.4f} USD >= {max_budget_usd:.2f} USD)."
+                "Detenido: la medición de coste dejó de estar disponible "
+                f"({cost_so_far.note}); no se puede garantizar el tope de {max_budget_usd:.2f} USD."
+            )
+            break
+        if cost_so_far.measured and (cost_so_far.estimated_cost_usd or 0.0) >= max_budget_usd:
+            stopped_reason = (
+                f"Detenido por tope de presupuesto "
+                f"({cost_so_far.estimated_cost_usd:.4f} USD >= {max_budget_usd:.2f} USD)."
             )
             break
 
@@ -139,7 +163,7 @@ def run_benchmark(
         cumulative_tokens,
         model_id=resolved_model,
         rows_attempted=rows_attempted,
-        pricing=pricing,
+        pricing=pricing_cfg,
     )
     rows_per_minute = (rows_attempted / wall_seconds * 60.0) if wall_seconds > 0 and rows_attempted > 0 else None
     completed_target = (rows_attempted == rows) and (stopped_reason is None)

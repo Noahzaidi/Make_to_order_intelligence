@@ -70,6 +70,22 @@ def load_pricing(path: Optional[Path] = None) -> dict[str, Any]:
     return load_yaml(path or (CONFIG_DIR / "pricing.yaml"))
 
 
+def resolve_model_pricing(
+    model_id: str,
+    pricing: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Resuelve la tarifa de un modelo en config/pricing.yaml (coincidencia exacta o por prefijo)."""
+    pricing_cfg = pricing or load_pricing()
+    models = pricing_cfg.get("models", {})
+    rate = models.get(model_id)
+    if rate is not None:
+        return rate
+    for key, candidate in models.items():
+        if model_id.startswith(key):
+            return candidate
+    return None
+
+
 def estimate_cost(
     token_usage: TokenUsage,
     model_id: str,
@@ -78,7 +94,6 @@ def estimate_cost(
 ) -> CostSummary:
     """Calcula el coste estimado de inferencia (USD y EUR) a partir de tokens reales."""
     pricing_cfg = pricing or load_pricing()
-    models = pricing_cfg.get("models", {})
     if (
         token_usage.input_tokens == 0
         and token_usage.output_tokens == 0
@@ -90,14 +105,7 @@ def estimate_cost(
             note="NO_MEDIDO (sin consumo de tokens registrado)",
         )
 
-    rate = models.get(model_id)
-    if rate is None:
-        # Intento de coincidencia por prefijo de versión (p. ej. claude-haiku-5-5-YYYYMMDD)
-        for key, candidate in models.items():
-            if model_id.startswith(key):
-                rate = candidate
-                break
-
+    rate = resolve_model_pricing(model_id, pricing_cfg)
     if rate is None:
         return CostSummary(
             measured=False,
