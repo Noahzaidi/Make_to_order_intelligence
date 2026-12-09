@@ -8,6 +8,7 @@ y de políticas sin confirmar (POLICY_UNDEFINED).
 
 from __future__ import annotations
 
+import math
 from typing import Any, Optional
 
 from src.normalization import (
@@ -76,11 +77,12 @@ def _is_positive_number_str(val: Optional[str]) -> bool:
                     total += float(num) / float(den)
                 else:
                     total += float(part)
-            return total > 0
+            return math.isfinite(total) and total > 0
         except (ValueError, ZeroDivisionError):
             return False
     try:
-        return float(s.replace(",", ".")) > 0
+        num = float(s.replace(",", "."))
+        return math.isfinite(num) and num > 0
     except ValueError:
         return False
 
@@ -299,7 +301,7 @@ def evaluate_policy_gate(
             )
         )
 
-    # 8. Cantidad final válida (> 0) y unidad física de conteo válida
+    # 8. Cantidad final válida (finita y > 0), multiplicador finito (si existe) y unidad física de conteo válida
     if (
         component.unidad is None
         or component.unidad.strip().lower() not in _VALID_NORMALIZED_COUNT_UNITS
@@ -316,13 +318,29 @@ def evaluate_policy_gate(
                     rule_ref="GATE-ING-01",
                 )
             )
-    elif component.cantidad_final is None or component.cantidad_final <= 0:
+    elif component.multiplicador is not None and (
+        not math.isfinite(component.multiplicador) or component.multiplicador <= 0
+    ):
         if not _has_reason_for_attr(reasons, "cantidad_final"):
             _add_reason(
                 ReviewReason(
                     code=ReviewReasonCode.INVALID_QUANTITY,
                     attribute="cantidad_final",
-                    message="Cantidad final ausente o no positiva.",
+                    message=f"Multiplicador no finito o no positivo: '{component.multiplicador}'.",
+                    rule_ref="GATE-QTY-01",
+                )
+            )
+    elif (
+        component.cantidad_final is None
+        or not math.isfinite(component.cantidad_final)
+        or component.cantidad_final <= 0
+    ):
+        if not _has_reason_for_attr(reasons, "cantidad_final"):
+            _add_reason(
+                ReviewReason(
+                    code=ReviewReasonCode.INVALID_QUANTITY,
+                    attribute="cantidad_final",
+                    message="Cantidad final ausente, no finita o no positiva.",
                     rule_ref="GATE-QTY-01",
                 )
             )
@@ -458,17 +476,32 @@ def apply_human_edit_and_revalidate(
         if raw_mult is None or str(raw_mult).strip() == "":
             updated.multiplicador = None
             updated.cantidad_final = None
+        elif isinstance(raw_mult, bool):
+            updated.multiplicador = None
+            updated.cantidad_final = None
+            edit_errors.append(
+                ReviewReason(
+                    code=ReviewReasonCode.INVALID_QUANTITY,
+                    attribute="cantidad_final",
+                    message=f"Multiplicador inválido (booleano): '{raw_mult}'.",
+                    rule_ref="GATE-QTY-01",
+                )
+            )
         else:
             try:
                 m_val = float(raw_mult)
-                if m_val <= 0:
-                    updated.multiplicador = m_val
+                if not math.isfinite(m_val) or m_val <= 0:
+                    updated.multiplicador = None
                     updated.cantidad_final = None
                     edit_errors.append(
                         ReviewReason(
                             code=ReviewReasonCode.INVALID_QUANTITY,
                             attribute="cantidad_final",
-                            message="El multiplicador editado debe ser mayor que 0.",
+                            message=(
+                                "El multiplicador editado debe ser un número finito mayor que 0 "
+                                f"(recibido: '{raw_mult}')."
+                            ),
+                            rule_ref="GATE-QTY-01",
                         )
                     )
                 else:
@@ -481,12 +514,28 @@ def apply_human_edit_and_revalidate(
                         not has_ingestion_blocker
                         and has_valid_unit
                         and updated.cantidad_original is not None
+                        and math.isfinite(updated.cantidad_original)
                         and updated.cantidad_original > 0
                     ):
-                        updated.cantidad_final = updated.cantidad_original * m_val
+                        calc_qty = updated.cantidad_original * m_val
+                        if math.isfinite(calc_qty) and calc_qty > 0:
+                            updated.cantidad_final = calc_qty
+                        else:
+                            updated.cantidad_final = None
+                            edit_errors.append(
+                                ReviewReason(
+                                    code=ReviewReasonCode.INVALID_QUANTITY,
+                                    attribute="cantidad_final",
+                                    message=(
+                                        "La cantidad final calculada no es finita "
+                                        f"(multiplicador '{raw_mult}' provoca desbordamiento)."
+                                    ),
+                                    rule_ref="GATE-QTY-01",
+                                )
+                            )
                     else:
                         updated.cantidad_final = None
-            except ValueError:
+            except (ValueError, TypeError, OverflowError):
                 updated.multiplicador = None
                 updated.cantidad_final = None
                 edit_errors.append(
@@ -494,6 +543,7 @@ def apply_human_edit_and_revalidate(
                         code=ReviewReasonCode.INVALID_QUANTITY,
                         attribute="cantidad_final",
                         message=f"Multiplicador inválido: '{raw_mult}'.",
+                        rule_ref="GATE-QTY-01",
                     )
                 )
 

@@ -85,6 +85,7 @@ def run_benchmark(
     auto_approved = 0
     stopped_reason: Optional[str] = None
     consecutive_failed_batches = 0
+    cost_measurement_incomplete = False
 
     for start_idx in range(0, len(all_rows), batch_size):
         batch = all_rows[start_idx : start_idx + batch_size]
@@ -111,6 +112,19 @@ def run_benchmark(
         cumulative_tokens.cache_read_input_tokens += run_res.token_usage.cache_read_input_tokens
         cumulative_tokens.api_calls += run_res.token_usage.api_calls
         cumulative_tokens.retries += run_res.token_usage.retries
+        cumulative_tokens.rows_missing_usage += run_res.token_usage.rows_missing_usage
+
+        batch_cost = estimate_cost(
+            run_res.token_usage,
+            model_id=resolved_model,
+            rows_attempted=run_res.rows_attempted,
+            pricing=pricing_cfg,
+        )
+        batch_usage_missing = run_res.rows_succeeded > 0 and (
+            not batch_cost.measured
+            or batch_cost.estimated_cost_usd is None
+            or run_res.token_usage.rows_missing_usage > 0
+        )
 
         cost_so_far = estimate_cost(
             cumulative_tokens,
@@ -122,7 +136,7 @@ def run_benchmark(
         rpm = (rows_attempted / elapsed * 60.0) if elapsed > 0 else 0.0
         cost_display = (
             f"${cost_so_far.estimated_cost_usd:.4f} USD"
-            if cost_so_far.measured and cost_so_far.estimated_cost_usd is not None
+            if (not batch_usage_missing and cost_so_far.measured and cost_so_far.estimated_cost_usd is not None)
             else "NO_MEDIDO"
         )
         print(
@@ -142,9 +156,24 @@ def run_benchmark(
         else:
             consecutive_failed_batches = 0
 
-        # Control de presupuesto explícito: detener si la medición de coste deja de estar disponible
-        # tras procesar filas con éxito o si se alcanza el tope configurado.
+        # Control de presupuesto por lote: detener inmediatamente si cualquier lote exitoso
+        # carece de telemetría de uso/coste (incluso si lotes anteriores sí reportaron tokens)
+        # o si el coste acumulado alcanza el tope configurado.
+        if batch_usage_missing:
+            cost_measurement_incomplete = True
+            missing_detail = (
+                f"{run_res.token_usage.rows_missing_usage} fila(s) sin tokens reportados"
+                if run_res.token_usage.rows_missing_usage > 0
+                else batch_cost.note
+            )
+            stopped_reason = (
+                f"Detenido: la medición de coste dejó de estar disponible en el lote "
+                f"[{start_idx}:{start_idx + len(batch)}] ({missing_detail}); "
+                f"no se puede garantizar el tope de {max_budget_usd:.2f} USD."
+            )
+            break
         if rows_succeeded > 0 and (not cost_so_far.measured or cost_so_far.estimated_cost_usd is None):
+            cost_measurement_incomplete = True
             stopped_reason = (
                 "Detenido: la medición de coste dejó de estar disponible "
                 f"({cost_so_far.note}); no se puede garantizar el tope de {max_budget_usd:.2f} USD."
@@ -159,12 +188,21 @@ def run_benchmark(
 
     wall_seconds = time.perf_counter() - t0
     finished_utc = datetime.now(timezone.utc).isoformat()
-    final_cost = estimate_cost(
-        cumulative_tokens,
-        model_id=resolved_model,
-        rows_attempted=rows_attempted,
-        pricing=pricing_cfg,
-    )
+    if cost_measurement_incomplete:
+        from src.schemas import CostSummary
+
+        final_cost = CostSummary(
+            measured=False,
+            pricing_version=str(pricing_cfg.get("pricing_version", "")),
+            note=f"NO_MEDIDO (telemetría de uso incompleta: {stopped_reason})",
+        )
+    else:
+        final_cost = estimate_cost(
+            cumulative_tokens,
+            model_id=resolved_model,
+            rows_attempted=rows_attempted,
+            pricing=pricing_cfg,
+        )
     rows_per_minute = (rows_attempted / wall_seconds * 60.0) if wall_seconds > 0 and rows_attempted > 0 else None
     completed_target = (rows_attempted == rows) and (stopped_reason is None)
 

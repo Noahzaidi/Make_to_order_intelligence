@@ -7,6 +7,7 @@ autorizadas.
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Optional
 
@@ -94,23 +95,24 @@ _MULTIPLICITY_FULL_RE = re.compile(
 
 # Indicadores adicionales de recubrimiento/acabado fuera de los alias del catálogo oficial
 _EXTRA_COATING_PATTERNS: tuple[str, ...] = (
-    r"GALVANIZAD[OA]S?",
-    r"GALVANIZED",
-    r"HOT[\s\-]+DIP(?:PED)?",
-    r"ELECTROZINCAD[OA]S?",
+    r"HOT[\s\-]+DIP(?:PED)?[\s\-]+GALVANI[SZ]ED",
+    r"YELLOW[\s\-]+ZINC(?:[\s\-]+(?:PLATED|COATED))?",
     r"ZINC[\s\-]+(?:PLATED|COATED|FLAKE)",
-    r"YELLOW\s+ZINC",
-    r"BLACK\s+OXIDE",
+    r"NICKEL[\s\-]+PLATED",
+    r"BLACK[\s\-]+OXIDE",
+    r"HOT[\s\-]+DIP(?:PED)?",
+    r"ELECTRO[\s\-]?ZINCAD[OA]S?",
+    r"GALVANIZAD[OA]S?",
+    r"GALVANI[SZ]ED",
     r"PHOSPHAT(?:ED|ING)",
     r"CROMATAD[OA]S?",
     r"CROMAD[OA]S?",
     r"NIQUELAD[OA]S?",
-    r"NICKEL[\s\-]+PLATED",
     r"CADMI(?:UM|AD[OA]S?)",
     r"PTFE",
     r"TEFLON",
     r"XYLAN",
-    r"SHERARDIZ(?:ED|AD[OA]S?)",
+    r"SHERARDI[SZ](?:ED|AD[OA]S?)",
     r"DELTA[\s\-]?TONE",
     r"DELTA[\s\-]?PROTEKT",
     r"EPOX[IY]",
@@ -324,36 +326,78 @@ def normalize_material(literal: str, rules: dict[str, Any]) -> tuple[Optional[st
 
 # --- 5. Acabado ---
 
+def detect_finish_mentions(
+    text: str,
+    rules: dict[str, Any],
+) -> list[tuple[int, int, str]]:
+    """Detecta menciones literales de acabados/recubrimientos (incluyendo variantes con guion)."""
+    if not text or not text.strip():
+        return []
+    upper = strip_accents_upper(text)
+    aliases: dict[str, str] = rules.get("acabado", {}).get("aliases", {})
+
+    long_alias_patterns: list[str] = []
+    short_alias_patterns: list[str] = []
+    for k in sorted(aliases.keys(), key=len, reverse=True):
+        if len(k) <= 2:
+            short_alias_patterns.append(re.escape(k))
+        else:
+            tokens = k.split()
+            if len(tokens) > 1:
+                long_alias_patterns.append(r"[\s\-]+".join(re.escape(t) for t in tokens))
+            else:
+                long_alias_patterns.append(re.escape(k))
+
+    # Frases y palabras completas: permitir guiones adyacentes (p. ej. hot-dip-galvanized, ptfe-coated, zincado-PTFE)
+    # Códigos cortos de 2 letras (BL, ZN, ZP): exigir frontera alfanumérica y evitar códigos con dígito (BL-01, 01-BL)
+    branches: list[str] = []
+    word_or_phrase = long_alias_patterns + list(_EXTRA_COATING_PATTERNS)
+    if word_or_phrase:
+        branches.append(rf"(?<![A-Za-z0-9])(?:{'|'.join(word_or_phrase)})(?![A-Za-z0-9])")
+    if short_alias_patterns:
+        branches.append(
+            rf"(?<![A-Za-z0-9/])(?<!\d-)(?:{'|'.join(short_alias_patterns)})(?![A-Za-z0-9/])(?!-\d)"
+        )
+    pattern = re.compile("|".join(branches))
+    return [(m.start(), m.end(), m.group(0)) for m in pattern.finditer(upper)]
+
+
 def normalize_acabado(literal: str, rules: dict[str, Any]) -> tuple[Optional[str], str]:
-    """Normaliza Acabado según sección 9 de rules.yaml (7 acabados oficiales)."""
+    """Normaliza Acabado según sección 9 de rules.yaml (7 acabados oficiales).
+
+    Rechaza literales compuestos con recubrimientos no oficiales o contradictorios
+    (p. ej. 'zincado PTFE' o 'zincado bicromatado') para no aprobar especificaciones incompletas.
+    """
     clean = _clean_space(strip_accents_upper(literal)).rstrip(".,;:")
     if not clean:
         return None, "empty_literal"
 
     aliases: dict[str, str] = rules["acabado"]["aliases"]
+    clean_spaced = _clean_space(clean.replace("-", " "))
     if clean in aliases:
         return aliases[clean], f"rules.acabado.alias({clean}->{aliases[clean]})"
+    if clean_spaced in aliases:
+        return aliases[clean_spaced], f"rules.acabado.alias({clean}->{aliases[clean_spaced]})"
+
+    mentions = detect_finish_mentions(literal, rules)
+    if mentions:
+        mapped: set[str] = set()
+        for _, _, m_val in mentions:
+            m_norm = _clean_space(m_val.replace("-", " "))
+            canon = aliases.get(m_val) or aliases.get(m_norm)
+            if canon is None:
+                return None, f"compound_or_unrecognized_acabado({clean})"
+            mapped.add(canon)
+        if len(mapped) == 1:
+            target = next(iter(mapped))
+            return target, f"rules.acabado.phrase({clean}->{target})"
+        return None, f"conflicting_acabado_in_literal({clean}->{sorted(mapped)})"
 
     for key in sorted(aliases.keys(), key=len, reverse=True):
-        if re.search(rf"\b{re.escape(key)}\b", clean):
+        if re.search(rf"\b{re.escape(key)}\b", clean_spaced):
             return aliases[key], f"rules.acabado.phrase({clean}->{aliases[key]})"
 
     return None, f"unrecognized_acabado({clean})"
-
-
-def detect_finish_mentions(
-    text: str,
-    rules: dict[str, Any],
-) -> list[tuple[int, int, str]]:
-    """Detecta menciones literales de acabados/recubrimientos en un texto (en coordenadas normalizadas sin tildes)."""
-    if not text or not text.strip():
-        return []
-    upper = strip_accents_upper(text)
-    aliases: dict[str, str] = rules.get("acabado", {}).get("aliases", {})
-    alias_patterns = [re.escape(k) for k in sorted(aliases.keys(), key=len, reverse=True)]
-    combined = "|".join(alias_patterns + list(_EXTRA_COATING_PATTERNS))
-    pattern = re.compile(rf"(?<![A-Za-z0-9/\-])(?:{combined})(?![A-Za-z0-9/\-])")
-    return [(m.start(), m.end(), m.group(0)) for m in pattern.finditer(upper)]
 
 
 # --- 6 y 7. Medida y Longitud ---
@@ -536,8 +580,8 @@ def _find_unclaimed_finish_mentions(
     row: SourceRow,
     extraction: RowExtractionResult,
     rules: dict[str, Any],
-) -> list[str]:
-    """Devuelve menciones de acabado en las celdas de la fila no reclamadas por ninguna evidencia verificada."""
+) -> list[tuple[str, str]]:
+    """Devuelve pares (columna, mencion) de acabados en la fila no reclamados por evidencias verificadas."""
     col_texts = {
         "DESCRIPCION": row.descripcion or "",
         "MATERIAL": row.material_col or "",
@@ -563,7 +607,7 @@ def _find_unclaimed_finish_mentions(
         for ev in comp.attributes.get("acabado", []):
             _register_ev(ev)
 
-    unclaimed: list[str] = []
+    unclaimed: list[tuple[str, str]] = []
     for col, text in col_texts.items():
         if not text:
             continue
@@ -578,7 +622,32 @@ def _find_unclaimed_finish_mentions(
                     for lit in claimed_literals_by_col[col]
                 )
             if not covered:
-                unclaimed.append(f"{col}:{m_val}")
+                unclaimed.append((col, m_val))
+    return unclaimed
+
+
+def _find_unclaimed_span_finishes(
+    component_span: str,
+    direct_evidences: list[Evidence],
+    rules: dict[str, Any],
+) -> list[str]:
+    """Devuelve menciones de acabado dentro de component_span no cubiertas por direct_evidences."""
+    mentions = detect_finish_mentions(component_span, rules)
+    if not mentions:
+        return []
+    span_upper = strip_accents_upper(component_span)
+    covered_spans: list[tuple[int, int]] = []
+    for ev in direct_evidences:
+        if ev.verified is False or not ev.literal or not ev.literal.strip():
+            continue
+        lit_upper = strip_accents_upper(ev.literal.strip())
+        for m in re.finditer(re.escape(lit_upper), span_upper):
+            covered_spans.append((m.start(), m.end()))
+
+    unclaimed: list[str] = []
+    for m_start, m_end, m_val in mentions:
+        if not any(m_start < e_end and e_start < m_end for e_start, e_end in covered_spans):
+            unclaimed.append(m_val)
     return unclaimed
 
 
@@ -966,7 +1035,35 @@ def normalize_row_components(
                 )
         omitted_finish_detected = False
         if len(acabado_parsed) == 1:
-            acabado_val = next(iter(acabado_parsed))
+            candidate_acabado = next(iter(acabado_parsed))
+            # Aplicar también comprobación de acabados no reclamados cuando ya se extrajo otro acabado
+            # (p. ej. 'zincado PTFE' donde solo se extrajo 'zincado')
+            unclaimed_span = _find_unclaimed_span_finishes(raw_comp.component_span, direct, rules)
+            extra_mentions: list[str] = []
+            for m_val in unclaimed_span:
+                if normalize_acabado(m_val, rules)[0] != candidate_acabado:
+                    extra_mentions.append(m_val)
+            for col, m_val in unclaimed_row_finishes:
+                if normalize_acabado(m_val, rules)[0] != candidate_acabado:
+                    extra_mentions.append(f"{col}:{m_val}")
+            extra_mentions = sorted(set(extra_mentions))
+            if extra_mentions:
+                omitted_finish_detected = True
+                acabado_val = None
+                acabado_notes.append(f"partial_finish_extraction({extra_mentions})")
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                        attribute="acabado",
+                        message=(
+                            "Recubrimiento/acabado adicional presente en origen no extraído "
+                            f"({extra_mentions}) junto a '{candidate_acabado}'; especificación incompleta."
+                        ),
+                        rule_ref="SPEC-FIN-01 / GATE-EVID-01",
+                    )
+                )
+            else:
+                acabado_val = candidate_acabado
         elif len(acabado_parsed) > 1:
             reasons.append(
                 ReviewReason(
@@ -996,7 +1093,8 @@ def normalize_row_components(
         elif not direct and not ambig and not unver:
             # Verificar que no existan menciones de acabado omitidas en el span del componente ni en la fila
             span_finishes = [m_val for _, _, m_val in detect_finish_mentions(raw_comp.component_span, rules)]
-            omitted_mentions = sorted(set(span_finishes + unclaimed_row_finishes))
+            row_finishes = [f"{col}:{m_val}" for col, m_val in unclaimed_row_finishes]
+            omitted_mentions = sorted(set(span_finishes + row_finishes))
             if omitted_mentions:
                 omitted_finish_detected = True
                 acabado_val = None
@@ -1021,9 +1119,7 @@ def normalize_row_components(
             TraceStep(
                 attribute="acabado",
                 raw_literals=[e.literal for e in direct + ambig],
-                evidence_verified=(
-                    (not unver) if (direct or ambig) else (not omitted_finish_detected)
-                ),
+                evidence_verified=(not unver and not omitted_finish_detected),
                 rule_or_policy="; ".join(acabado_notes) or "SPEC-FIN-01",
                 normalized_value=acabado_val,
             )
@@ -1324,11 +1420,16 @@ def normalize_row_components(
         if (
             not row.ingestion_errors
             and row.quantity is not None
+            and math.isfinite(row.quantity)
             and row.quantity > 0
             and row.unit is not None
             and multiplicador is not None
+            and math.isfinite(multiplicador)
+            and multiplicador > 0
         ):
-            cantidad_final = row.quantity * multiplicador
+            calc_qty = row.quantity * multiplicador
+            if math.isfinite(calc_qty) and calc_qty > 0:
+                cantidad_final = calc_qty
 
         traces.append(
             TraceStep(

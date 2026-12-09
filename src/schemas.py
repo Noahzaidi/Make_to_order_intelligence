@@ -301,6 +301,7 @@ class TokenUsage(BaseModel):
     reasoning_tokens: int = 0
     api_calls: int = 0
     retries: int = 0
+    rows_missing_usage: int = 0
 
 
 class CostSummary(BaseModel):

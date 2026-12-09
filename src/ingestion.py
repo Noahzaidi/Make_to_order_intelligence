@@ -187,6 +187,97 @@ def _make_source_id(sheet: str, row_number: int, row_index: int) -> str:
 DEFAULT_MAX_ROWS = 50_000
 DEFAULT_MAX_COLS = 100
 DEFAULT_MAX_CELLS = 2_000_000
+DEFAULT_MAX_ARCHIVE_ENTRIES = 1_000
+DEFAULT_MAX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+DEFAULT_MAX_SHARED_STRINGS_BYTES = 10 * 1024 * 1024
+DEFAULT_MAX_EXPANSION_RATIO = 50.0
+_RATIO_CHECK_MIN_BYTES = 256 * 1024
+
+
+def _validate_xlsx_archive(
+    archive_source: Union[str, Path, BinaryIO],
+    *,
+    archive_size: int,
+    max_cells: int,
+    max_archive_entries: int = DEFAULT_MAX_ARCHIVE_ENTRIES,
+    max_uncompressed_bytes: int = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    max_shared_strings_bytes: int = DEFAULT_MAX_SHARED_STRINGS_BYTES,
+    max_expansion_ratio: float = DEFAULT_MAX_EXPANSION_RATIO,
+) -> None:
+    """Valida expansión del contenedor ZIP/.xlsx y de sharedStrings.xml ANTES de cargar openpyxl."""
+    import zipfile
+
+    effective_shared_strings_bytes = min(
+        max_shared_strings_bytes, max(64 * 1024, max_cells * 4_096)
+    )
+    effective_uncompressed_bytes = min(
+        max_uncompressed_bytes, max(128 * 1024, max_cells * 8_192)
+    )
+
+    try:
+        with zipfile.ZipFile(archive_source, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > max_archive_entries:
+                raise IngestionError(
+                    f"El archivo Excel excede el límite máximo de entradas internas "
+                    f"({len(infos):,} > {max_archive_entries:,})."
+                )
+
+            # 1. Comprobación rápida de cabeceras antes de descomprimir
+            declared_total = 0
+            declared_shared = 0
+            for info in infos:
+                declared_total += max(0, info.file_size)
+                if info.filename.lower().endswith("sharedstrings.xml"):
+                    declared_shared += max(0, info.file_size)
+                if declared_shared > effective_shared_strings_bytes:
+                    raise IngestionError(
+                        "La tabla sharedStrings.xml excede el límite máximo de memoria permitido "
+                        f"({declared_shared:,} > {effective_shared_strings_bytes:,} bytes)."
+                    )
+                if declared_total > effective_uncompressed_bytes:
+                    raise IngestionError(
+                        "El tamaño descomprimido del libro Excel excede el límite permitido "
+                        f"({declared_total:,} > {effective_uncompressed_bytes:,} bytes)."
+                    )
+
+            # 2. Verificación en streaming de bytes descomprimidos reales (inmune a cabeceras falsas)
+            actual_total = 0
+            actual_shared = 0
+            base_compressed = max(archive_size, 1)
+            for info in infos:
+                if info.is_dir():
+                    continue
+                is_shared = info.filename.lower().endswith("sharedstrings.xml")
+                with zf.open(info, "r") as member:
+                    while True:
+                        chunk = member.read(65_536)
+                        if not chunk:
+                            break
+                        n = len(chunk)
+                        actual_total += n
+                        if is_shared:
+                            actual_shared += n
+                            if actual_shared > effective_shared_strings_bytes:
+                                raise IngestionError(
+                                    "La tabla sharedStrings.xml excede el límite máximo de memoria permitido "
+                                    f"(> {effective_shared_strings_bytes:,} bytes)."
+                                )
+                        if actual_total > effective_uncompressed_bytes:
+                            raise IngestionError(
+                                "El tamaño descomprimido del libro Excel excede el límite permitido "
+                                f"(> {effective_uncompressed_bytes:,} bytes)."
+                            )
+                        if (
+                            actual_total > _RATIO_CHECK_MIN_BYTES
+                            and (actual_total / base_compressed) > max_expansion_ratio
+                        ):
+                            raise IngestionError(
+                                "El libro Excel presenta una relación de expansión anómala "
+                                f"({actual_total / base_compressed:.1f}x > {max_expansion_ratio:.1f}x)."
+                            )
+    except zipfile.BadZipFile as exc:
+        raise IngestionError(f"El archivo no es un libro Excel (.xlsx) válido: {exc}") from exc
 
 
 def _validate_worksheet_limits(
@@ -227,31 +318,67 @@ def ingest_excel(
     max_rows: int = DEFAULT_MAX_ROWS,
     max_cols: int = DEFAULT_MAX_COLS,
     max_cells: int = DEFAULT_MAX_CELLS,
+    max_uncompressed_bytes: int = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    max_shared_strings_bytes: int = DEFAULT_MAX_SHARED_STRINGS_BYTES,
+    max_expansion_ratio: float = DEFAULT_MAX_EXPANSION_RATIO,
 ) -> IngestionResult:
     """Importa un Excel MTO, detecta cabecera y devuelve SourceRow ordenadas.
 
-    Usa modo read_only y aplica límites estrictos de filas, columnas y celdas
-    antes y durante la iteración para evitar agotamiento de memoria con hojas
-    malformadas o excesivamente dispersas.
+    Aplica límites de expansión de archivo/sharedStrings antes de abrir openpyxl,
+    valida dimensiones declaradas, reinicia las dimensiones de la hoja para no
+    perder filas cuando `<dimension>` está truncado y aplica límites estrictos
+    de filas, columnas y celdas sobre el contenido real.
     """
     import zipfile
     from openpyxl.utils.exceptions import InvalidFileException
 
-    try:
-        if isinstance(source, (str, Path)):
-            wb = openpyxl.load_workbook(source, data_only=True, read_only=True)
-            wb_formulas = openpyxl.load_workbook(source, data_only=False, read_only=True)
-        elif isinstance(source, bytes):
-            wb = openpyxl.load_workbook(io.BytesIO(source), data_only=True, read_only=True)
-            wb_formulas = openpyxl.load_workbook(io.BytesIO(source), data_only=False, read_only=True)
-        else:
-            raw_bytes = source.read()
-            wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
-            wb_formulas = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=False, read_only=True)
-    except (zipfile.BadZipFile, InvalidFileException, KeyError) as exc:
-        raise IngestionError(f"El archivo no es un libro Excel (.xlsx) válido: {exc}") from exc
+    raw_bytes: Optional[bytes] = None
+    if isinstance(source, (str, Path)):
+        src_path = Path(source)
+        _validate_xlsx_archive(
+            src_path,
+            archive_size=src_path.stat().st_size,
+            max_cells=max_cells,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+            max_shared_strings_bytes=max_shared_strings_bytes,
+            max_expansion_ratio=max_expansion_ratio,
+        )
+    elif isinstance(source, bytes):
+        raw_bytes = source
+        _validate_xlsx_archive(
+            io.BytesIO(raw_bytes),
+            archive_size=len(raw_bytes),
+            max_cells=max_cells,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+            max_shared_strings_bytes=max_shared_strings_bytes,
+            max_expansion_ratio=max_expansion_ratio,
+        )
+    else:
+        raw_bytes = source.read()
+        _validate_xlsx_archive(
+            io.BytesIO(raw_bytes),
+            archive_size=len(raw_bytes),
+            max_cells=max_cells,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+            max_shared_strings_bytes=max_shared_strings_bytes,
+            max_expansion_ratio=max_expansion_ratio,
+        )
 
+    wb = None
+    wb_formulas = None
     try:
+        try:
+            if raw_bytes is None:
+                wb = openpyxl.load_workbook(source, data_only=True, read_only=True)
+                wb_formulas = openpyxl.load_workbook(source, data_only=False, read_only=True)
+            else:
+                wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
+                wb_formulas = openpyxl.load_workbook(
+                    io.BytesIO(raw_bytes), data_only=False, read_only=True
+                )
+        except (zipfile.BadZipFile, InvalidFileException, KeyError) as exc:
+            raise IngestionError(f"El archivo no es un libro Excel (.xlsx) válido: {exc}") from exc
+
         if sheet_name is not None:
             if sheet_name not in wb.sheetnames:
                 raise IngestionError(
@@ -271,12 +398,17 @@ def ingest_excel(
             ws_formulas, max_rows=max_rows, max_cols=max_cols, max_cells=max_cells
         )
 
+        # Reiniciar dimensiones declaradas tras validarlas: evita que un <dimension>
+        # incorrecto o truncado recorte filas reales en modo read_only.
+        ws.reset_dimensions()
+        ws_formulas.reset_dimensions()
+
         best_row_num: Optional[int] = None
         best_mapping: dict[str, int] = {}
         best_raw_headers: list[str] = []
         partial_candidates: list[tuple[int, dict[str, int]]] = []
 
-        # Iterar en streaming acotando filas, columnas y celdas totales (protección si falta <dimension>)
+        # Iterar en streaming sobre el contenido real aplicando límites estrictos
         from itertools import zip_longest
 
         val_iter = ws.iter_rows(min_row=1, min_col=1, values_only=True)
@@ -352,7 +484,9 @@ def ingest_excel(
                 continue
 
             raw_cells: dict[str, Any] = {}
-            for col_idx, val in enumerate(row_vals):
+            total_cols_for_raw = max(len(row_vals), len(best_raw_headers))
+            for col_idx in range(total_cols_for_raw):
+                val = row_vals[col_idx] if col_idx < len(row_vals) else None
                 header_label = (
                     best_raw_headers[col_idx]
                     if col_idx < len(best_raw_headers) and best_raw_headers[col_idx]
@@ -413,5 +547,7 @@ def ingest_excel(
             warnings=warnings,
         )
     finally:
-        wb.close()
-        wb_formulas.close()
+        if wb is not None:
+            wb.close()
+        if wb_formulas is not None:
+            wb_formulas.close()

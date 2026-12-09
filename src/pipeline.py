@@ -113,6 +113,17 @@ def run_pipeline_from_rows(
             continue
 
         rows_succeeded += 1
+        row_has_text = bool(
+            row.descripcion.strip() or row.material_col.strip() or row.medida_col.strip()
+        )
+        row_total_tokens = (
+            extraction.input_tokens
+            + extraction.output_tokens
+            + extraction.cache_creation_input_tokens
+            + extraction.cache_read_input_tokens
+        )
+        if row_has_text and row_total_tokens == 0:
+            token_usage.rows_missing_usage += 1
 
         # Verificar evidencia literal y composición del set
         verify_row_extraction(row, extraction, rules_cfg)
