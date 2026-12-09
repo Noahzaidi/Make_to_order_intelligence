@@ -194,6 +194,86 @@ DEFAULT_MAX_EXPANSION_RATIO = 50.0
 _RATIO_CHECK_MIN_BYTES = 256 * 1024
 
 
+_SHARED_STRINGS_CONTENT_TYPE = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedstrings+xml"
+)
+_MAX_CONTENT_TYPES_BYTES = 1024 * 1024  # 1 MiB cap on [Content_Types].xml itself
+
+
+def _normalize_zip_part_name(name: str) -> str:
+    import posixpath
+
+    cleaned = name.strip().replace("\\", "/").lstrip("/")
+    return posixpath.normpath(cleaned).lower() if cleaned else ""
+
+
+def _discover_shared_string_targets(
+    zf: Any,
+    infos: list[Any],
+    max_ct_bytes: int,
+) -> tuple[set[str], set[str]]:
+    """Identifica rutas y extensiones de tablas sharedStrings a partir de [Content_Types].xml."""
+    import urllib.parse
+    import xml.etree.ElementTree as ET
+
+    shared_paths: set[str] = set()
+    shared_exts: set[str] = set()
+
+    ct_info = next(
+        (info for info in infos if _normalize_zip_part_name(info.filename) == "[content_types].xml"),
+        None,
+    )
+    if ct_info is None:
+        return shared_paths, shared_exts
+
+    limit = min(_MAX_CONTENT_TYPES_BYTES, max_ct_bytes)
+    if ct_info.file_size > limit:
+        raise IngestionError(
+            f"[Content_Types].xml excede el límite máximo permitido ({ct_info.file_size:,} > {limit:,} bytes)."
+        )
+
+    with zf.open(ct_info, "r") as member:
+        ct_bytes = member.read(limit + 1)
+    if len(ct_bytes) > limit:
+        raise IngestionError(
+            f"[Content_Types].xml excede el límite máximo permitido (> {limit:,} bytes)."
+        )
+
+    try:
+        root = ET.fromstring(ct_bytes)
+    except ET.ParseError as exc:
+        raise IngestionError(f"[Content_Types].xml malformado en el libro Excel: {exc}") from exc
+
+    for elem in root.iter():
+        tag = elem.tag.rsplit("}", 1)[-1].lower()
+        ctype = (elem.attrib.get("ContentType") or "").strip().lower()
+        if ctype != _SHARED_STRINGS_CONTENT_TYPE:
+            continue
+        if tag == "override":
+            raw_part = elem.attrib.get("PartName") or ""
+            for candidate in (raw_part, urllib.parse.unquote(raw_part)):
+                norm = _normalize_zip_part_name(candidate)
+                if norm:
+                    shared_paths.add(norm)
+        elif tag == "default":
+            ext = (elem.attrib.get("Extension") or "").strip().lstrip(".").lower()
+            if ext:
+                shared_exts.add(ext)
+
+    return shared_paths, shared_exts
+
+
+def _is_shared_strings_entry(
+    filename: str,
+    shared_paths: set[str],
+    shared_exts: set[str],
+) -> bool:
+    norm = _normalize_zip_part_name(filename)
+    if norm in shared_paths or norm.endswith("sharedstrings.xml"):
+        return True
+    return any(norm.endswith(f".{ext}") for ext in shared_exts)
+
+
 def _validate_xlsx_archive(
     archive_source: Union[str, Path, BinaryIO],
     *,
@@ -204,7 +284,7 @@ def _validate_xlsx_archive(
     max_shared_strings_bytes: int = DEFAULT_MAX_SHARED_STRINGS_BYTES,
     max_expansion_ratio: float = DEFAULT_MAX_EXPANSION_RATIO,
 ) -> None:
-    """Valida expansión del contenedor ZIP/.xlsx y de sharedStrings.xml ANTES de cargar openpyxl."""
+    """Valida expansión del contenedor ZIP/.xlsx y tablas sharedStrings ANTES de cargar openpyxl."""
     import zipfile
 
     effective_shared_strings_bytes = min(
@@ -223,16 +303,20 @@ def _validate_xlsx_archive(
                     f"({len(infos):,} > {max_archive_entries:,})."
                 )
 
+            shared_paths, shared_exts = _discover_shared_string_targets(
+                zf, infos, effective_uncompressed_bytes
+            )
+
             # 1. Comprobación rápida de cabeceras antes de descomprimir
             declared_total = 0
             declared_shared = 0
             for info in infos:
                 declared_total += max(0, info.file_size)
-                if info.filename.lower().endswith("sharedstrings.xml"):
+                if _is_shared_strings_entry(info.filename, shared_paths, shared_exts):
                     declared_shared += max(0, info.file_size)
                 if declared_shared > effective_shared_strings_bytes:
                     raise IngestionError(
-                        "La tabla sharedStrings.xml excede el límite máximo de memoria permitido "
+                        "La tabla sharedStrings excede el límite máximo de memoria permitido "
                         f"({declared_shared:,} > {effective_shared_strings_bytes:,} bytes)."
                     )
                 if declared_total > effective_uncompressed_bytes:
@@ -248,7 +332,7 @@ def _validate_xlsx_archive(
             for info in infos:
                 if info.is_dir():
                     continue
-                is_shared = info.filename.lower().endswith("sharedstrings.xml")
+                is_shared = _is_shared_strings_entry(info.filename, shared_paths, shared_exts)
                 with zf.open(info, "r") as member:
                     while True:
                         chunk = member.read(65_536)
@@ -260,7 +344,7 @@ def _validate_xlsx_archive(
                             actual_shared += n
                             if actual_shared > effective_shared_strings_bytes:
                                 raise IngestionError(
-                                    "La tabla sharedStrings.xml excede el límite máximo de memoria permitido "
+                                    "La tabla sharedStrings excede el límite máximo de memoria permitido "
                                     f"(> {effective_shared_strings_bytes:,} bytes)."
                                 )
                         if actual_total > effective_uncompressed_bytes:

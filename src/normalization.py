@@ -612,13 +612,14 @@ def _find_unclaimed_finish_mentions(
         if not text:
             continue
         for m_start, m_end, m_val in detect_finish_mentions(text, rules):
+            # Exigir cobertura completa de la mención (no solapamiento parcial como 'zinc plated' dentro de 'yellow zinc plated')
             covered = any(
-                m_start < e_end and e_start < m_end
+                e_start <= m_start and m_end <= e_end
                 for e_start, e_end in claimed_spans_by_col[col]
             )
             if not covered and claimed_literals_by_col[col]:
                 covered = any(
-                    m_val in lit or lit in m_val
+                    m_val in lit
                     for lit in claimed_literals_by_col[col]
                 )
             if not covered:
@@ -631,7 +632,7 @@ def _find_unclaimed_span_finishes(
     direct_evidences: list[Evidence],
     rules: dict[str, Any],
 ) -> list[str]:
-    """Devuelve menciones de acabado dentro de component_span no cubiertas por direct_evidences."""
+    """Devuelve menciones de acabado dentro de component_span no cubiertas completamente por direct_evidences."""
     mentions = detect_finish_mentions(component_span, rules)
     if not mentions:
         return []
@@ -646,7 +647,7 @@ def _find_unclaimed_span_finishes(
 
     unclaimed: list[str] = []
     for m_start, m_end, m_val in mentions:
-        if not any(m_start < e_end and e_start < m_end for e_start, e_end in covered_spans):
+        if not any(e_start <= m_start and m_end <= e_end for e_start, e_end in covered_spans):
             unclaimed.append(m_val)
     return unclaimed
 

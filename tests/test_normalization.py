@@ -1105,3 +1105,99 @@ def test_hyphenated_coatings_detected_when_omitted_and_normalized_when_extracted
     _, comps_ok = _run_deterministic(row, llm_ok)
     assert comps_ok[0].acabado == "GALVANIZADO EN CALIENTE"
     assert comps_ok[0].status == ComponentStatus.RESUELTA
+
+
+def test_coating_qualifier_dropped_blocks_approval() -> None:
+    # 1. Source says 'yellow zinc plated' (BICROMATADO), extractor drops 'yellow' and extracts only 'zinc plated'
+    row = SourceRow(
+        source_id="FIN_QUAL_1",
+        row_index=0,
+        sheet="MTO",
+        row_number=70,
+        item="FQ1",
+        descripcion="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, yellow zinc plated",
+        material_col="acero",
+        medida_col="M12x50",
+        quantity=25.0,
+        unit="uds",
+    )
+    llm_dropped_qual = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, yellow zinc plated",
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo hexagonal")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", "M12 x 50 mm")],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                    acabado=[_ev("DESCRIPCION", "zinc plated")],
+                ),
+            )
+        ]
+    )
+    _, comps = _run_deterministic(row, llm_dropped_qual)
+    c = comps[0]
+    assert c.acabado is None
+    assert c.status == ComponentStatus.REVISION_MANUAL
+    assert any(
+        r.code == ReviewReasonCode.EXTRACTION_UNCERTAIN and r.attribute == "acabado"
+        for r in c.review_reasons
+    )
+    acabado_trace = next(t for t in c.trace if t.attribute == "acabado")
+    assert acabado_trace.evidence_verified is False
+
+    # 2. Hyphenated variant 'yellow-zinc-plated' with only 'zinc-plated' extracted -> also blocked
+    row_h = SourceRow(
+        source_id="FIN_QUAL_2",
+        row_index=1,
+        sheet="MTO",
+        row_number=71,
+        item="FQ2",
+        descripcion="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, yellow-zinc-plated",
+        material_col="acero",
+        medida_col="M12x50",
+        quantity=25.0,
+        unit="uds",
+    )
+    llm_dropped_h = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, yellow-zinc-plated",
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo hexagonal")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", "M12 x 50 mm")],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                    acabado=[_ev("DESCRIPCION", "zinc-plated")],
+                ),
+            )
+        ]
+    )
+    _, comps_h = _run_deterministic(row_h, llm_dropped_h)
+    assert comps_h[0].acabado is None
+    assert comps_h[0].status == ComponentStatus.REVISION_MANUAL
+
+    # 3. Full phrase 'yellow zinc plated' extracted -> resolves cleanly as BICROMATADO
+    llm_full = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, yellow zinc plated",
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo hexagonal")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", "M12 x 50 mm")],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                    acabado=[_ev("DESCRIPCION", "yellow zinc plated")],
+                ),
+            )
+        ]
+    )
+    _, comps_full = _run_deterministic(row, llm_full)
+    assert comps_full[0].acabado == "BICROMATADO"
+    assert comps_full[0].status == ComponentStatus.RESUELTA

@@ -229,3 +229,50 @@ def test_shared_strings_archive_expansion_rejected_before_openpyxl_load(
 
     with pytest.raises(IngestionError, match="sharedStrings|expansión|descomprimido"):
         ingest_excel(bomb)
+
+
+def test_renamed_shared_strings_in_content_types_enforces_shared_strings_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import zipfile
+
+    base = _make_xlsx_bytes(
+        [
+            ["ITEM", "DESCRIPCION", "CANT.", "UD"],
+            ["1", "Tornillo DIN 933 M10x40", 10, "uds"],
+        ]
+    )
+    # Relocate shared strings table to xl/alternate.xml (11 MiB > 10 MiB default sharedStrings limit,
+    # stored uncompressed so total archive is ~11 MiB < 50 MiB overall limit and ratio ~1x).
+    relocated_payload = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1">'
+        "<si><t>" + ("B" * (11 * 1024 * 1024)) + "</t></si></sst>"
+    ).encode("utf-8")
+    override_tag = (
+        '<Override PartName="/xl/alternate.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+    )
+
+    in_buf = io.BytesIO(base)
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(in_buf, "r") as zin, zipfile.ZipFile(
+        out_buf, "w", compression=zipfile.ZIP_STORED
+    ) as zout:
+        for item in zin.infolist():
+            content = zin.read(item.filename)
+            if item.filename == "[Content_Types].xml":
+                xml = content.decode("utf-8")
+                assert "</Types>" in xml
+                content = xml.replace("</Types>", f"{override_tag}</Types>").encode("utf-8")
+            zout.writestr(item.filename, content)
+        zout.writestr("xl/alternate.xml", relocated_payload)
+    relocated_xlsx = out_buf.getvalue()
+
+    def _must_not_load(*args, **kwargs):
+        raise AssertionError("openpyxl.load_workbook should not be called on >10 MiB sharedStrings")
+
+    monkeypatch.setattr(openpyxl, "load_workbook", _must_not_load)
+
+    with pytest.raises(IngestionError, match="sharedStrings"):
+        ingest_excel(relocated_xlsx)
