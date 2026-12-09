@@ -276,3 +276,87 @@ def test_renamed_shared_strings_in_content_types_enforces_shared_strings_limit(
 
     with pytest.raises(IngestionError, match="sharedStrings"):
         ingest_excel(relocated_xlsx)
+
+
+def test_conflicting_duplicate_and_case_colliding_manifests_rejected_before_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import zipfile
+
+    base = _make_xlsx_bytes(
+        [
+            ["ITEM", "DESCRIPCION", "CANT.", "UD"],
+            ["1", "Tornillo DIN 933 M10x40", 10, "uds"],
+        ]
+    )
+    table_4kib = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1">'
+        "<si><t>" + ("C" * 4096) + "</t></si></sst>"
+    ).encode("utf-8")
+    override_tag = (
+        '<Override PartName="/xl/alternate.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+    )
+
+    def _build_with_manifests(decoy_name: str) -> bytes:
+        import warnings
+
+        in_buf = io.BytesIO(base)
+        out_buf = io.BytesIO()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with zipfile.ZipFile(in_buf, "r") as zin, zipfile.ZipFile(
+                out_buf, "w", compression=zipfile.ZIP_DEFLATED
+            ) as zout:
+                orig_ct = zin.read("[Content_Types].xml")
+                real_ct = orig_ct.decode("utf-8").replace("</Types>", f"{override_tag}</Types>").encode("utf-8")
+                # Write decoy manifest FIRST (omits sharedStrings override), real manifest SECOND
+                zout.writestr(decoy_name, orig_ct)
+                for item in zin.infolist():
+                    if item.filename == "[Content_Types].xml":
+                        zout.writestr("[Content_Types].xml", real_ct)
+                    else:
+                        zout.writestr(item, zin.read(item.filename))
+                zout.writestr("xl/alternate.xml", table_4kib)
+        return out_buf.getvalue()
+
+    def _must_not_load(*args, **kwargs):
+        raise AssertionError("openpyxl.load_workbook should not be called on conflicting archive")
+
+    monkeypatch.setattr(openpyxl, "load_workbook", _must_not_load)
+
+    # 1. Differently capitalized decoy manifest '[content_types].xml' + real '[Content_Types].xml'
+    case_decoy = _build_with_manifests("[content_types].xml")
+    with pytest.raises(IngestionError, match="duplicadas|colisión|conflicto"):
+        ingest_excel(case_decoy, max_shared_strings_bytes=1024)
+
+    # 2. Duplicate exact-name '[Content_Types].xml' entries
+    dup_manifest = _build_with_manifests("[Content_Types].xml")
+    with pytest.raises(IngestionError, match="duplicadas|colisión|conflicto"):
+        ingest_excel(dup_manifest, max_shared_strings_bytes=1024)
+
+    # 3. Case-colliding non-manifest archive entries
+    in_buf = io.BytesIO(base)
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(in_buf, "r") as zin, zipfile.ZipFile(
+        out_buf, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
+        for item in zin.infolist():
+            zout.writestr(item, zin.read(item.filename))
+        zout.writestr("xl/extra.xml", b"<x/>")
+        zout.writestr("xl/EXTRA.xml", b"<x/>")
+    with pytest.raises(IngestionError, match="duplicadas|colisión"):
+        ingest_excel(out_buf.getvalue())
+
+    # 4. Single non-canonical manifest name '[content_types].xml' only
+    in_buf2 = io.BytesIO(base)
+    out_buf2 = io.BytesIO()
+    with zipfile.ZipFile(in_buf2, "r") as zin, zipfile.ZipFile(
+        out_buf2, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
+        for item in zin.infolist():
+            target_name = "[content_types].xml" if item.filename == "[Content_Types].xml" else item.filename
+            zout.writestr(target_name, zin.read(item.filename))
+    with pytest.raises(IngestionError, match="no canónico"):
+        ingest_excel(out_buf2.getvalue())

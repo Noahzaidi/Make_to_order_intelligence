@@ -117,7 +117,7 @@ MTO_THINKING_MODE=disabled
 ## Usage & Commands
 
 ```bash
-# 1. Offline unit & Streamlit smoke test suite (no network, zero API cost — 164 tests)
+# 1. Offline unit & Streamlit smoke test suite (no network, zero API cost — 165 tests)
 python -m pytest -q
 
 # 2. Live Anthropic integration tests (requires ANTHROPIC_API_KEY in .env)
@@ -171,7 +171,7 @@ mto-intelligence/
     generate_synthetic.py         # Seeded synthetic fixture & benchmark generator
     evaluate.py                   # Ground-truth evaluation CLI
     benchmark.py                  # Budget-guarded live benchmark CLI
-  tests/                          # 164 offline unit/UI tests + live integration suite
+  tests/                          # 165 offline unit/UI tests + live integration suite
   docs/
     architecture.md               # System design, safety controls & production roadmap
 ```

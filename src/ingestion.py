@@ -212,19 +212,29 @@ def _discover_shared_string_targets(
     infos: list[Any],
     max_ct_bytes: int,
 ) -> tuple[set[str], set[str]]:
-    """Identifica rutas y extensiones de tablas sharedStrings a partir de [Content_Types].xml."""
+    """Identifica rutas y extensiones de tablas sharedStrings desde el manifiesto canónico [Content_Types].xml."""
     import urllib.parse
     import xml.etree.ElementTree as ET
 
     shared_paths: set[str] = set()
     shared_exts: set[str] = set()
 
-    ct_info = next(
-        (info for info in infos if _normalize_zip_part_name(info.filename) == "[content_types].xml"),
-        None,
-    )
-    if ct_info is None:
+    ct_matches = [
+        info for info in infos if _normalize_zip_part_name(info.filename) == "[content_types].xml"
+    ]
+    if len(ct_matches) > 1:
+        raise IngestionError(
+            "El archivo Excel contiene múltiples manifiestos [Content_Types].xml en conflicto."
+        )
+    if not ct_matches:
         return shared_paths, shared_exts
+
+    ct_info = ct_matches[0]
+    if ct_info.filename != "[Content_Types].xml":
+        raise IngestionError(
+            f"Manifiesto no canónico en el archivo Excel: '{ct_info.filename}' "
+            "(se requiere '[Content_Types].xml')."
+        )
 
     limit = min(_MAX_CONTENT_TYPES_BYTES, max_ct_bytes)
     if ct_info.file_size > limit:
@@ -302,6 +312,19 @@ def _validate_xlsx_archive(
                     f"El archivo Excel excede el límite máximo de entradas internas "
                     f"({len(infos):,} > {max_archive_entries:,})."
                 )
+
+            # Rechazar nombres duplicados o en colisión (mayúsculas/rutas) para evitar manifiestos señuelo
+            seen_norm_names: dict[str, str] = {}
+            for info in infos:
+                if info.is_dir():
+                    continue
+                norm_name = _normalize_zip_part_name(info.filename)
+                if norm_name in seen_norm_names:
+                    raise IngestionError(
+                        "El archivo Excel contiene entradas duplicadas o en colisión: "
+                        f"'{seen_norm_names[norm_name]}' y '{info.filename}'."
+                    )
+                seen_norm_names[norm_name] = info.filename
 
             shared_paths, shared_exts = _discover_shared_string_targets(
                 zf, infos, effective_uncompressed_bytes
