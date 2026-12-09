@@ -1,0 +1,341 @@
+"""Ingesta determinista de ficheros Excel MTO.
+
+Detecta la fila de cabecera mediante alias normalizados (sin posición fija),
+conserva todas las celdas originales y el orden de origen, omite únicamente
+filas totalmente vacías y valida cantidades positivas y unidades físicas.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import math
+import re
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, BinaryIO, Optional, Union
+
+import openpyxl
+
+from src.schemas import SourceRow
+
+HEADER_ALIASES: dict[str, set[str]] = {
+    "ITEM": {"ITEM", "POS", "POSICION", "LINEA", "LINE", "NO", "NUM", "NUMERO", "ID"},
+    "DESCRIPCION": {
+        "DESCRIPCION",
+        "DESCRIPTION",
+        "DESC",
+        "DESCRIPCION MATERIAL",
+        "MATERIAL DESCRIPTION",
+        "CONCEPTO",
+    },
+    "MATERIAL": {"MATERIAL", "MAT", "MATERIAL CALIDAD", "CALIDAD MATERIAL"},
+    "MEDIDA": {"MEDIDA", "MEDIDAS", "SIZE", "DIMENSION", "DIMENSIONES", "DIAMETRO"},
+    "CANT.": {"CANT", "CANTIDAD", "QTY", "QUANTITY", "CANT TOTAL", "CANTIDAD TOTAL"},
+    "UD": {"UD", "UDS", "UND", "UNDS", "UNIDAD", "UNIDADES", "UNIT", "UNITS", "UOM", "UM"},
+}
+
+ESSENTIAL_COLUMNS: tuple[str, ...] = ("DESCRIPCION", "CANT.", "UD")
+
+VALID_COUNT_UNITS: dict[str, str] = {
+    "UD": "uds",
+    "UDS": "uds",
+    "UND": "uds",
+    "UNDS": "uds",
+    "U": "uds",
+    "UN": "uds",
+    "UNIDAD": "uds",
+    "UNIDADES": "uds",
+    "UNIT": "uds",
+    "UNITS": "uds",
+    "EA": "uds",
+    "EACH": "uds",
+    "PC": "uds",
+    "PCS": "uds",
+    "PZA": "uds",
+    "PZAS": "uds",
+    "PIEZA": "uds",
+    "PIEZAS": "uds",
+    "SET": "sets",
+    "SETS": "sets",
+    "CJTO": "sets",
+    "CJTOS": "sets",
+    "CONJUNTO": "sets",
+    "CONJUNTOS": "sets",
+    "JGO": "sets",
+    "JUEGO": "sets",
+    "JUEGOS": "sets",
+    "NO": "uds",
+    "NOS": "uds",
+}
+
+
+class IngestionError(ValueError):
+    """Error accionable cuando el Excel no tiene una cabecera válida o faltan columnas esenciales."""
+
+
+@dataclass
+class IngestionResult:
+    """Resultado de ingesta de un libro Excel MTO."""
+
+    sheet_name: str
+    header_row_number: int
+    column_mapping: dict[str, int]  # canonical_name -> 0-based col index
+    raw_headers: list[str]
+    rows: list[SourceRow]
+    empty_rows_skipped: int
+    warnings: list[str]
+
+
+def normalize_header_text(value: Any) -> str:
+    """Normaliza encabezados: sin tildes, mayúsculas, espacios colapsados y sin puntuación final."""
+    if value is None:
+        return ""
+    text = str(value).strip()
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = text.upper()
+    text = re.sub(r"[./\\\-_:;]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def _match_header_row(row_values: tuple[Any, ...]) -> dict[str, int]:
+    """Intenta mapear una fila candidata a columnas canónicas sin adivinar posiciones."""
+    mapping: dict[str, int] = {}
+    for col_idx, raw_val in enumerate(row_values):
+        norm = normalize_header_text(raw_val)
+        if not norm:
+            continue
+        for canonical, aliases in HEADER_ALIASES.items():
+            if norm in aliases and canonical not in mapping:
+                mapping[canonical] = col_idx
+                break
+    return mapping
+
+
+def _stringify_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def _parse_quantity(value: Any) -> tuple[Optional[float], Optional[str], Optional[str]]:
+    """Valida cantidad numérica positiva sin redondeos ni conversiones silenciosas."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None, None, "Cantidad ausente en columna CANT."
+
+    raw_str = _stringify_cell(value)
+    if isinstance(value, bool):
+        return None, raw_str, f"Cantidad inválida (booleano): '{raw_str}'"
+
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if math.isnan(num) or math.isinf(num):
+            return None, raw_str, f"Cantidad no numérica: '{raw_str}'"
+        if num <= 0:
+            return None, raw_str, f"Cantidad debe ser positiva (> 0): '{raw_str}'"
+        return num, raw_str, None
+
+    cleaned = raw_str.replace(" ", "")
+    # Aceptar decimal con coma solo si no hay ambigüedad de miles (p. ej. '12,5')
+    if "," in cleaned and "." not in cleaned:
+        parts = cleaned.split(",")
+        if len(parts) == 2 and len(parts[1]) != 3:
+            cleaned = f"{parts[0]}.{parts[1]}"
+        else:
+            return None, raw_str, f"Formato numérico ambiguo en CANT.: '{raw_str}'"
+
+    try:
+        num = float(cleaned)
+    except ValueError:
+        return None, raw_str, f"Cantidad no numérica en CANT.: '{raw_str}'"
+
+    if math.isnan(num) or math.isinf(num) or num <= 0:
+        return None, raw_str, f"Cantidad debe ser positiva (> 0): '{raw_str}'"
+    return num, raw_str, None
+
+
+def _parse_unit(value: Any) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Valida unidad física compatible con conteo de unidades/conjuntos sin convertir unidades no autorizadas."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None, None, "Unidad ausente en columna UD."
+    raw_str = str(value).strip()
+    norm = normalize_header_text(raw_str)
+    if norm in VALID_COUNT_UNITS:
+        # Conservamos la unidad normalizada legible ('uds' o 'sets') y preservamos raw
+        return raw_str.lower() if norm in {"UD", "UDS"} else VALID_COUNT_UNITS[norm], raw_str, None
+    return (
+        None,
+        raw_str,
+        (
+            f"Unidad '{raw_str}' no compatible con unidades físicas de conteo "
+            "(no se realizan conversiones no autorizadas)."
+        ),
+    )
+
+
+def _make_source_id(sheet: str, row_number: int, row_index: int) -> str:
+    digest = hashlib.sha1(f"{sheet}|{row_number}|{row_index}".encode("utf-8")).hexdigest()[:8]
+    safe_sheet = re.sub(r"[^A-Za-z0-9_-]+", "_", sheet).strip("_") or "SHEET"
+    return f"{safe_sheet}_R{row_number:04d}_{digest}"
+
+
+def ingest_excel(
+    source: Union[str, Path, bytes, BinaryIO],
+    sheet_name: Optional[str] = None,
+    max_header_scan_rows: int = 30,
+) -> IngestionResult:
+    """Importa un Excel MTO, detecta cabecera y devuelve SourceRow ordenadas."""
+    if isinstance(source, (str, Path)):
+        wb = openpyxl.load_workbook(source, data_only=True)
+        wb_formulas = openpyxl.load_workbook(source, data_only=False)
+    elif isinstance(source, bytes):
+        wb = openpyxl.load_workbook(io.BytesIO(source), data_only=True)
+        wb_formulas = openpyxl.load_workbook(io.BytesIO(source), data_only=False)
+    else:
+        raw_bytes = source.read()
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
+        wb_formulas = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=False)
+
+    try:
+        if sheet_name is not None:
+            if sheet_name not in wb.sheetnames:
+                raise IngestionError(
+                    f"La hoja '{sheet_name}' no existe. Hojas disponibles: {wb.sheetnames}"
+                )
+            ws = wb[sheet_name]
+            ws_formulas = wb_formulas[sheet_name]
+        else:
+            # Preferir hoja llamada 'MTO' (insensible a mayúsculas); si no, la primera hoja
+            mto_sheets = [s for s in wb.sheetnames if s.strip().upper() == "MTO"]
+            target_title = mto_sheets[0] if mto_sheets else wb.sheetnames[0]
+            ws = wb[target_title]
+            ws_formulas = wb_formulas[target_title]
+
+        best_row_num: Optional[int] = None
+        best_mapping: dict[str, int] = {}
+        best_raw_headers: list[str] = []
+        partial_candidates: list[tuple[int, dict[str, int]]] = []
+
+        val_rows = list(ws.iter_rows(values_only=True))
+        raw_formula_rows = list(ws_formulas.iter_rows(values_only=True))
+        all_rows: list[tuple[Any, ...]] = []
+        for r_idx, v_row in enumerate(val_rows):
+            f_row = raw_formula_rows[r_idx] if r_idx < len(raw_formula_rows) else ()
+            merged = tuple(
+                v if v is not None else (f_row[c_idx] if c_idx < len(f_row) else None)
+                for c_idx, v in enumerate(v_row)
+            )
+            all_rows.append(merged)
+        for idx, row_vals in enumerate(all_rows[:max_header_scan_rows], start=1):
+            mapping = _match_header_row(row_vals)
+            if mapping:
+                partial_candidates.append((idx, mapping))
+            has_essentials = all(col in mapping for col in ESSENTIAL_COLUMNS)
+            if has_essentials and len(mapping) > len(best_mapping):
+                best_row_num = idx
+                best_mapping = mapping
+                best_raw_headers = [_stringify_cell(v) for v in row_vals]
+
+        if best_row_num is None:
+            # Construir error accionable detallando columnas faltantes
+            if partial_candidates:
+                closest_row, closest_map = max(partial_candidates, key=lambda x: len(x[1]))
+                missing = [c for c in ESSENTIAL_COLUMNS if c not in closest_map]
+                raise IngestionError(
+                    f"No se pudo detectar una cabecera completa en la hoja '{ws.title}'. "
+                    f"Fila más cercana: fila {closest_row} con columnas reconocidas {sorted(closest_map.keys())}; "
+                    f"faltan columnas esenciales: {missing}."
+                )
+            raise IngestionError(
+                f"No se encontró ninguna fila de cabecera reconocible en las primeras "
+                f"{max_header_scan_rows} filas de la hoja '{ws.title}'. "
+                f"Columnas esenciales esperadas: {list(ESSENTIAL_COLUMNS)}."
+            )
+
+        warnings: list[str] = []
+        for optional_col in ("ITEM", "MATERIAL", "MEDIDA"):
+            if optional_col not in best_mapping:
+                warnings.append(
+                    f"Columna opcional '{optional_col}' no detectada en cabecera (fila {best_row_num})."
+                )
+
+        source_rows: list[SourceRow] = []
+        empty_skipped = 0
+        row_index = 0
+
+        for excel_row_num in range(best_row_num + 1, len(all_rows) + 1):
+            row_vals = all_rows[excel_row_num - 1]
+            # Omitir únicamente filas totalmente vacías
+            if all(v is None or (isinstance(v, str) and not v.strip()) for v in row_vals):
+                empty_skipped += 1
+                continue
+
+            raw_cells: dict[str, Any] = {}
+            for col_idx, val in enumerate(row_vals):
+                header_label = (
+                    best_raw_headers[col_idx]
+                    if col_idx < len(best_raw_headers) and best_raw_headers[col_idx]
+                    else f"COL_{col_idx + 1}"
+                )
+                raw_cells[header_label] = None if val is None else str(val)
+
+            def _get_col(canonical: str) -> Any:
+                cidx = best_mapping.get(canonical)
+                if cidx is None or cidx >= len(row_vals):
+                    return None
+                return row_vals[cidx]
+
+            item_val = _get_col("ITEM")
+            item_str = _stringify_cell(item_val) or None
+            desc_str = _stringify_cell(_get_col("DESCRIPCION"))
+            mat_str = _stringify_cell(_get_col("MATERIAL"))
+            med_str = _stringify_cell(_get_col("MEDIDA"))
+
+            qty, qty_raw, qty_err = _parse_quantity(_get_col("CANT."))
+            unit, unit_raw, unit_err = _parse_unit(_get_col("UD"))
+
+            errors: list[str] = []
+            if not desc_str and not mat_str and not med_str:
+                errors.append("Fila sin texto descriptivo en DESCRIPCION, MATERIAL ni MEDIDA.")
+            if qty_err:
+                errors.append(qty_err)
+            if unit_err:
+                errors.append(unit_err)
+
+            source_rows.append(
+                SourceRow(
+                    source_id=_make_source_id(ws.title, excel_row_num, row_index),
+                    row_index=row_index,
+                    sheet=ws.title,
+                    row_number=excel_row_num,
+                    item=item_str,
+                    descripcion=desc_str,
+                    material_col=mat_str,
+                    medida_col=med_str,
+                    raw_cells=raw_cells,
+                    quantity=qty,
+                    quantity_raw=qty_raw,
+                    unit=unit,
+                    unit_raw=unit_raw,
+                    ingestion_errors=errors,
+                )
+            )
+            row_index += 1
+
+        return IngestionResult(
+            sheet_name=ws.title,
+            header_row_number=best_row_num,
+            column_mapping=best_mapping,
+            raw_headers=best_raw_headers,
+            rows=source_rows,
+            empty_rows_skipped=empty_skipped,
+            warnings=warnings,
+        )
+    finally:
+        wb.close()
+        wb_formulas.close()

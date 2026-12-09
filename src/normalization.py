@@ -1,0 +1,1249 @@
+"""Normalización determinista de atributos y cálculo de cantidades.
+
+Todas las equivalencias se cargan desde config/rules.yaml y las decisiones
+abiertas desde config/policy.yaml. No se incorporan equivalencias externas no
+autorizadas.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Optional
+
+from src.evidence import strip_accents_upper
+from src.schemas import (
+    ATTRIBUTE_NAMES,
+    Evidence,
+    EvidenceScope,
+    NormalizedComponent,
+    RawComponent,
+    ReviewReason,
+    ReviewReasonCode,
+    RowExtractionResult,
+    SourceRow,
+    TraceStep,
+)
+
+# Palabras numéricas básicas para multiplicidad explícita
+_WORD_NUMBERS: dict[str, int] = {
+    "UN": 1,
+    "UNA": 1,
+    "UNO": 1,
+    "ONE": 1,
+    "DOS": 2,
+    "TWO": 2,
+    "TRES": 3,
+    "THREE": 3,
+    "CUATRO": 4,
+    "FOUR": 4,
+    "CINCO": 5,
+    "FIVE": 5,
+    "SEIS": 6,
+    "SIX": 6,
+}
+
+# Regex de formatos de medida y longitud
+_METRIC_MX_L_RE = re.compile(
+    r"\bM\s*(\d+(?:[.,]\d+)?)\s*[xX×]\s*(\d+(?:[.,]\d+)?)\s*(MM|\"|''|IN|PULG|LG)?\b",
+    flags=re.IGNORECASE,
+)
+_METRIC_ONLY_RE = re.compile(r"\bM\s*(\d+(?:[.,]\d+)?)\b", flags=re.IGNORECASE)
+
+# Fracciones o enteros en pulgadas, opcionalmente compuestos (ej. 7/8", 1", 1-1/4", 1 1/4")
+_INCH_VAL = r"(?:\d+\s*[- ]\s*\d+/\d+|\d+/\d+|\d+(?:[.,]\d+)?)"
+_INCH_UNIT = r"(?:\"|''|\bIN\b|\bINCH(?:ES)?\b|\bPULG(?:ADAS?)?\b)"
+
+_IMPERIAL_X_L_RE = re.compile(
+    rf"(?P<diam>{_INCH_VAL})\s*(?P<dunit>{_INCH_UNIT})\s*[xX×]\s*"
+    rf"(?P<len>{_INCH_VAL})\s*(?P<lunit>MM|\"|''|\bIN\b|\bLG\b)?",
+    flags=re.IGNORECASE,
+)
+_IMPERIAL_ONLY_RE = re.compile(
+    rf"(?P<diam>{_INCH_VAL})\s*(?P<dunit>{_INCH_UNIT})",
+    flags=re.IGNORECASE,
+)
+
+_STANDALONE_LENGTH_RE = re.compile(
+    rf"^(?:L\s*=\s*)?(?P<len>{_INCH_VAL})\s*(?P<lunit>MM|\"|''|IN|LG)?(?:\s*LG)?$",
+    flags=re.IGNORECASE,
+)
+
+
+def _clean_space(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip())
+
+
+def _normalize_decimal(val: str) -> str:
+    s = val.strip().replace(",", ".")
+    # Evitar ceros innecesarios como '90.0' si venía entero
+    if re.fullmatch(r"\d+\.0+", s):
+        return s.split(".")[0]
+    return s
+
+
+# --- 1. Nombre ---
+
+def normalize_nombre(literal: str, rules: dict[str, Any]) -> tuple[Optional[str], str]:
+    """Normaliza Nombre según sección 3 de rules.yaml (sin distinguir subtipos)."""
+    clean = _clean_space(strip_accents_upper(literal))
+    if not clean:
+        return None, "empty_literal"
+
+    aliases: dict[str, str] = {}
+    aliases.update(rules["nombre"]["aliases"])
+    aliases.update(rules["nombre"].get("plural_aliases", {}))
+
+    if clean in aliases:
+        return aliases[clean], f"rules.nombre.exact({clean})"
+
+    # Coincidencia por frase más larga primero (ej. STUD BOLT antes que BOLT; Tornillo hexagonal -> TORNILLO)
+    matched_canonicals: set[str] = set()
+    remaining = clean
+    for key in sorted(aliases.keys(), key=len, reverse=True):
+        pattern = rf"\b{re.escape(key)}\b"
+        if re.search(pattern, remaining):
+            matched_canonicals.add(aliases[key])
+            remaining = re.sub(pattern, " ", remaining)
+
+    if len(matched_canonicals) == 1:
+        canonical = next(iter(matched_canonicals))
+        return canonical, f"rules.nombre.phrase({clean}->{canonical})"
+    if len(matched_canonicals) > 1:
+        return None, f"ambiguous_multiple_types({sorted(matched_canonicals)})"
+    return None, f"unrecognized_nombre({clean})"
+
+
+# --- 2. Norma ---
+
+def canonicalize_norma_code(literal: str) -> str:
+    """Normaliza espaciado y mayúsculas de un código de norma sin inventar equivalencias."""
+    s = _clean_space(strip_accents_upper(literal)).rstrip(".,;:")
+    # Quitar grados que a veces vienen pegados (ej. 'ASTM A193, GR B7' -> 'ASTM A193')
+    s = re.sub(r",?\s*\b(?:GR\.?|GRADE|GRADO)\s+[A-Z0-9]+\b.*$", "", s).strip().rstrip(",")
+    # Normalizar prefijos frecuentes sin espacio (DIN931 -> DIN 931, ISO4017 -> ISO 4017)
+    s = re.sub(r"^DIN\s*EN\s*(\d+)", r"DIN EN \1", s)
+    s = re.sub(r"^DIN\s*(\d+)\s*([A-Z](?:-[A-Z])?)?$", lambda m: f"DIN {m.group(1)}" + (f" {m.group(2)}" if m.group(2) else ""), s)
+    s = re.sub(r"^ISO\s*(\d+)", r"ISO \1", s)
+    s = re.sub(r"^EN\s*(\d+)", r"EN \1", s)
+    s = re.sub(r"^ASTM\s*([A-Z]\d+)", r"ASTM \1", s)
+    s = re.sub(r"^ASME\s*([A-Z]\d+)", r"ASME \1", s)
+    s = re.sub(r"^MSS\s*SP[-\s]*(\d+)", r"MSS SP-\1", s)
+    return _clean_space(s)
+
+
+def normalize_norma(literal: str, rules: dict[str, Any]) -> tuple[Optional[str], str]:
+    """Normaliza Norma según sección 8 de rules.yaml (25 equivalencias exactas; DIN no listado se conserva)."""
+    canon = canonicalize_norma_code(literal)
+    if not canon:
+        return None, "empty_literal"
+
+    equivalences: dict[str, str] = rules["norma"]["equivalences"]
+    if canon in equivalences:
+        target = equivalences[canon]
+        return target, f"rules.norma.equivalence({canon}->{target})"
+
+    expected_prefixes: list[str] = rules["norma"]["expected_prefixes"]
+    for prefix in sorted(expected_prefixes, key=len, reverse=True):
+        if canon.startswith(f"{prefix} ") or canon.startswith(f"{prefix}-"):
+            return canon, f"rules.norma.preserved({canon})"
+
+    return None, f"unrecognized_norma_format({canon})"
+
+
+# --- 3. Calidad ---
+
+def _build_quality_lookup(rules: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    """Mapa normalizado -> (valor_canonico_tabla, grupo_id)."""
+    lookup: dict[str, tuple[str, str]] = {}
+    for group_id, cfg in rules["calidad"]["groups"].items():
+        for val in cfg["values"]:
+            key = _clean_space(strip_accents_upper(val))
+            lookup[key] = (val, group_id)
+            # Variantes menores de espacio/guion (ej. A4 70 -> A4-70, 100 HV -> 100HV)
+            compact = re.sub(r"[\s\-]+", "", key)
+            lookup.setdefault(compact, (val, group_id))
+    return lookup
+
+
+def is_known_quality_or_standard(literal: str, rules: dict[str, Any]) -> bool:
+    """Devuelve True si el literal corresponde a una calidad o norma (nunca material)."""
+    clean = _clean_space(strip_accents_upper(literal))
+    if not clean:
+        return False
+    q_lookup = _build_quality_lookup(rules)
+    if clean in q_lookup or re.sub(r"[\s\-]+", "", clean) in q_lookup:
+        return True
+    norm_val, _ = normalize_norma(literal, rules)
+    if norm_val is not None:
+        return True
+    # Patrones como 'GR B7', 'GR 2H', 'ASTM A193 GR B7/A194 GR 2H'
+    if re.search(r"\b(?:ASTM|DIN|ISO|ASME|EN|MSS\s*SP)\b", clean):
+        return True
+    if re.match(r"^(?:GR\.?|GRADE|GRADO|CL\.?|CLASS|CLASE)\s+[A-Z0-9]+$", clean):
+        return True
+    if re.fullmatch(r"(?:A[24](?:-\d{2})?|B\d+[A-Z]?|2H|L\d+|\d+\.\d+|\d{3}HV)", clean):
+        return True
+    return False
+
+
+def normalize_calidad(
+    literal: str,
+    rules: dict[str, Any],
+    source_context: str = "",
+) -> tuple[Optional[str], Optional[str], str]:
+    """Normaliza Calidad según sección 5 de rules.yaml.
+
+    Devuelve (calidad_normalizada, grupo_calidad, nota_regla).
+    """
+    clean = _clean_space(strip_accents_upper(literal)).rstrip(".,;:")
+    if not clean:
+        return None, None, "empty_literal"
+
+    q_lookup = _build_quality_lookup(rules)
+    if clean in q_lookup:
+        canonical, grp = q_lookup[clean]
+        return canonical, grp, f"rules.calidad.group({grp})"
+
+    compact = re.sub(r"[\s\-]+", "", clean)
+    if compact in q_lookup:
+        canonical, grp = q_lookup[compact]
+        return canonical, grp, f"rules.calidad.group({grp})"
+
+    # Comprobar prefijos explícitos de grado externo (ej. 'GR B7', 'GR. 2H', 'GRADE L7', 'ASTM B7')
+    prefixes = rules["calidad"].get("external_grade_prefixes", ["GR.", "GR", "GRADE", "GRADO"])
+    prefix_pat = "|".join(re.escape(p) for p in sorted(prefixes, key=len, reverse=True))
+    m_ext = re.match(rf"^(?:{prefix_pat})\s+([A-Z0-9][A-Z0-9\-\.]*)$", clean)
+    if m_ext:
+        code = m_ext.group(1)
+        # Por si era 'GR. 5' u otro token en tabla tras quitar prefijo
+        if code in q_lookup:
+            canonical, grp = q_lookup[code]
+            return canonical, grp, f"rules.calidad.group({grp})"
+        return code, None, f"rules.calidad.external_marked_grade({clean}->{code})"
+
+    # Caso 'ASTM B7' o 'ASTM A193 GR B7' si el extractor incluyó la norma junto al grado
+    m_astm_gr = re.search(rf"\b(?:{prefix_pat})\s+([A-Z0-9][A-Z0-9\-]*)\b", clean)
+    if m_astm_gr:
+        code = m_astm_gr.group(1)
+        return code, None, f"rules.calidad.external_marked_grade({clean}->{code})"
+
+    # Si el literal aislado (ej. 'B7' o '2H') está marcado explícitamente como grado en el texto fuente
+    if source_context and re.fullmatch(r"[A-Z0-9][A-Z0-9\-]{0,7}", clean):
+        ctx_upper = strip_accents_upper(source_context)
+        if re.search(rf"\b(?:{prefix_pat})\s+{re.escape(clean)}\b", ctx_upper):
+            return clean, None, f"rules.calidad.external_marked_in_source({clean})"
+
+    return None, None, f"doubtful_or_unmarked_grade({clean})"
+
+
+# --- 4. Material ---
+
+def normalize_material(literal: str, rules: dict[str, Any]) -> tuple[Optional[str], str]:
+    """Normaliza Material según sección 4 de rules.yaml. Rechaza grados/normas."""
+    clean = _clean_space(strip_accents_upper(literal)).rstrip(".,;:")
+    if not clean:
+        return None, "empty_literal"
+
+    if is_known_quality_or_standard(clean, rules):
+        return None, f"rejected_quality_or_standard_as_material({clean})"
+
+    aliases: dict[str, str] = rules["material"]["aliases"]
+    if clean in aliases:
+        return aliases[clean], f"rules.material.alias({clean}->{aliases[clean]})"
+
+    # Buscar alias más largo (ACERO INOXIDABLE antes que ACERO)
+    for key in sorted(aliases.keys(), key=len, reverse=True):
+        if re.search(rf"\b{re.escape(key)}\b", clean):
+            return aliases[key], f"rules.material.phrase({clean}->{aliases[key]})"
+
+    other_metals: set[str] = set(rules["material"].get("other_explicit_metals", []))
+    if clean in other_metals:
+        return clean, f"rules.material.other_metal({clean})"
+    for metal in sorted(other_metals, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(metal)}\b", clean):
+            return metal, f"rules.material.other_metal({metal})"
+
+    return None, f"unrecognized_material({clean})"
+
+
+# --- 5. Acabado ---
+
+def normalize_acabado(literal: str, rules: dict[str, Any]) -> tuple[Optional[str], str]:
+    """Normaliza Acabado según sección 9 de rules.yaml (7 acabados oficiales)."""
+    clean = _clean_space(strip_accents_upper(literal)).rstrip(".,;:")
+    if not clean:
+        return None, "empty_literal"
+
+    aliases: dict[str, str] = rules["acabado"]["aliases"]
+    if clean in aliases:
+        return aliases[clean], f"rules.acabado.alias({clean}->{aliases[clean]})"
+
+    for key in sorted(aliases.keys(), key=len, reverse=True):
+        if re.search(rf"\b{re.escape(key)}\b", clean):
+            return aliases[key], f"rules.acabado.phrase({clean}->{aliases[key]})"
+
+    return None, f"unrecognized_acabado({clean})"
+
+
+# --- 6 y 7. Medida y Longitud ---
+
+def _canonicalize_inch(diam: str) -> str:
+    d = _clean_space(diam)
+    d = re.sub(r"\s*/\s*", "/", d)
+    d = re.sub(r"\s*-\s*", "-", d)
+    return f'{d}"'
+
+
+def parse_medida_literal(literal: str) -> tuple[Optional[str], Optional[str], Optional[str], str]:
+    """Parsea un literal de medida (opcionalmente con longitud embebida como M20x90 o 7/8\" X 130 LG).
+
+    Devuelve (medida, longitud_num, unidad_longitud_explicita, formato).
+    """
+    s = _clean_space(literal)
+    if not s:
+        return None, None, None, "empty"
+
+    # 1. Métrica con longitud (MxL)
+    m = _METRIC_MX_L_RE.search(s)
+    if m:
+        diam = f"M{_normalize_decimal(m.group(1))}"
+        length_val = _normalize_decimal(m.group(2))
+        raw_u = (m.group(3) or "").upper()
+        unit = "mm" if raw_u == "MM" else ('"' if raw_u in {'"', "''", "IN", "PULG"} else None)
+        return diam, length_val, unit, "metric_mxl"
+
+    # 2. Pulgadas con longitud (7/8" X 130 LG)
+    m = _IMPERIAL_X_L_RE.search(s)
+    if m:
+        diam = _canonicalize_inch(m.group("diam"))
+        length_val = _normalize_decimal(m.group("len"))
+        raw_u = (m.group("lunit") or "").upper()
+        unit = "mm" if raw_u == "MM" else ('"' if raw_u in {'"', "''", "IN"} else None)
+        return diam, length_val, unit, "imperial_xl"
+
+    # 3. Solo métrica (M16)
+    m = _METRIC_ONLY_RE.search(s)
+    if m:
+        return f"M{_normalize_decimal(m.group(1))}", None, None, "metric_only"
+
+    # 4. Solo pulgadas (7/8", 1")
+    m = _IMPERIAL_ONLY_RE.search(s)
+    if m:
+        return _canonicalize_inch(m.group("diam")), None, None, "imperial_only"
+
+    return None, None, None, f"unrecognized_medida({s})"
+
+
+def parse_longitud_literal(literal: str) -> tuple[Optional[str], Optional[str], str]:
+    """Parsea un literal de longitud independiente (ej. '130 LG', '90', '40 mm', '5\"', 'M20x90')."""
+    s = _clean_space(literal)
+    if not s:
+        return None, None, "empty"
+
+    # Si el extractor puso 'M20x90' o '7/8" X 130 LG' en longitud, extraer la parte de longitud
+    _, embedded_len, embedded_unit, fmt = parse_medida_literal(s)
+    if embedded_len is not None:
+        return embedded_len, embedded_unit, f"from_{fmt}"
+
+    m = _STANDALONE_LENGTH_RE.match(s)
+    if m:
+        val = _normalize_decimal(m.group("len"))
+        raw_u = (m.group("lunit") or "").upper()
+        if raw_u == "MM":
+            return val, "mm", "explicit_mm"
+        if raw_u in {'"', "''", "IN"}:
+            return val, '"', "explicit_inch"
+        return val, None, "unitless"
+
+    # Fallback: buscar patrón '<num> mm' o '<num> LG' dentro de un fragmento
+    m_inner = re.search(r"(\d+(?:[.,]\d+)?)\s*(MM|\"|''|IN|LG)\b", s, flags=re.IGNORECASE)
+    if m_inner:
+        val = _normalize_decimal(m_inner.group(1))
+        raw_u = m_inner.group(2).upper()
+        unit = "mm" if raw_u == "MM" else ('"' if raw_u in {'"', "''", "IN"} else None)
+        return val, unit, "inner_match"
+
+    return None, None, f"unrecognized_longitud({s})"
+
+
+# --- Multiplicidad ---
+
+def parse_multiplicity_literal(literal: str) -> tuple[Optional[float], str]:
+    """Extrae multiplicador numérico positivo de un literal explícito (ej. '2', 'W/2', '1', 'dos')."""
+    s = _clean_space(strip_accents_upper(literal))
+    if not s:
+        return None, "empty"
+
+    # Quitar prefijos comunes W/, C/W, CON, WITH, X
+    cleaned = re.sub(r"^(?:C/W|W/|WITH|CON|X)\s*", "", s).strip()
+    m_num = re.search(r"(\d+(?:[.,]\d+)?)", cleaned)
+    if m_num:
+        val = float(m_num.group(1).replace(",", "."))
+        if val > 0:
+            return val, f"explicit_numeric({literal}->{val:g})"
+        return None, f"non_positive_multiplicity({literal})"
+
+    for word, num in _WORD_NUMBERS.items():
+        if re.search(rf"\b{word}\b", cleaned):
+            return float(num), f"explicit_word({literal}->{num})"
+
+    return None, f"unparseable_multiplicity({literal})"
+
+
+# --- Normalización completa de una fila (con sets y extrapolación controlada) ---
+
+def _filter_evidences_for_component(
+    comp_evidences: list[Evidence],
+    row_evidences: list[Evidence],
+    is_single_component: bool,
+) -> tuple[list[Evidence], list[Evidence], list[Evidence]]:
+    """Separa evidencias en (aplicables_verificadas, ambiguas_o_globales, no_verificadas).
+
+    Regla clave:
+    - En filas de 1 solo componente, el ámbito 'row' aplica inequívocamente al componente.
+    - En sets (>1 componente), el ámbito 'component' prima sobre 'row'/'ambiguous';
+      si un atributo no tiene evidencia 'component' pero sí 'row'/'ambiguous', NO se
+      propaga automáticamente y se registra como ambiguo.
+    """
+    verified_direct: list[Evidence] = []
+    verified_ambiguous: list[Evidence] = []
+    unverified: list[Evidence] = []
+
+    for ev in comp_evidences:
+        if ev.verified is False:
+            unverified.append(ev)
+        elif ev.scope == EvidenceScope.COMPONENT:
+            verified_direct.append(ev)
+        elif is_single_component and ev.scope == EvidenceScope.ROW:
+            verified_direct.append(ev)
+        else:
+            verified_ambiguous.append(ev)
+
+    for ev in row_evidences:
+        if ev.verified is False:
+            unverified.append(ev)
+        elif is_single_component and ev.scope in (EvidenceScope.ROW, EvidenceScope.COMPONENT):
+            verified_direct.append(ev)
+        else:
+            verified_ambiguous.append(ev)
+
+    return verified_direct, verified_ambiguous, unverified
+
+
+def normalize_row_components(
+    row: SourceRow,
+    extraction: RowExtractionResult,
+    rules: dict[str, Any],
+    policy: dict[str, Any],
+) -> list[NormalizedComponent]:
+    """Normaliza todos los componentes de una fila y calcula cantidades y trazas."""
+    if extraction.failed or not extraction.components:
+        return []
+
+    rules_version = str(rules.get("rules_version", "unknown"))
+    policy_version = str(policy.get("policy_version", "unknown"))
+    policies = policy.get("policies", {})
+
+    is_single = len(extraction.components) == 1
+    normalized_list: list[NormalizedComponent] = []
+    # Guardar metadatos temporales por componente para el paso de extrapolación de medida
+    explicit_medida_indices: list[int] = []
+    embedded_lengths: dict[int, tuple[Optional[str], Optional[str], str]] = {}
+    full_source_context = f"{row.descripcion} | {row.material_col} | {row.medida_col}"
+
+    for idx, raw_comp in enumerate(extraction.components):
+        reasons: list[ReviewReason] = []
+        traces: list[TraceStep] = []
+        comp_evidences: dict[str, list[Evidence]] = {k: [] for k in ATTRIBUTE_NAMES}
+
+        if extraction.composition_uncertain:
+            reasons.append(
+                ReviewReason(
+                    code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                    attribute=None,
+                    message="Incertidumbre en composición del set: "
+                    + "; ".join(extraction.composition_notes),
+                    rule_ref="GATE-EVID-01",
+                )
+            )
+        if raw_comp.span_verified is False:
+            reasons.append(
+                ReviewReason(
+                    code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                    attribute="nombre",
+                    message=f"Fragmento de componente no verificado en origen: '{raw_comp.component_span}'.",
+                    rule_ref="GATE-EVID-01",
+                )
+            )
+
+        # --- 1. NOMBRE ---
+        direct, ambig, unver = _filter_evidences_for_component(
+            raw_comp.attributes.get("nombre", []),
+            extraction.row_level_attributes.get("nombre", []),
+            is_single,
+        )
+        comp_evidences["nombre"] = direct + ambig + unver
+        nombre_val: Optional[str] = None
+        if unver:
+            reasons.append(
+                ReviewReason(
+                    code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                    attribute="nombre",
+                    message=f"Evidencia de nombre no verificada: {[e.literal for e in unver]}.",
+                    rule_ref="GATE-EVID-01",
+                )
+            )
+        nombre_candidates: set[str] = set()
+        nombre_notes: list[str] = []
+        for ev in direct:
+            val, note = normalize_nombre(ev.literal, rules)
+            nombre_notes.append(note)
+            if val:
+                nombre_candidates.add(val)
+            else:
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                        attribute="nombre",
+                        message=f"No se pudo normalizar el nombre '{ev.literal}' ({note}).",
+                        rule_ref="SPEC-TYPE-01",
+                    )
+                )
+        if not nombre_candidates and raw_comp.span_verified:
+            # Fallback determinista al span verificado del componente
+            val, note = normalize_nombre(raw_comp.component_span, rules)
+            if val:
+                nombre_candidates.add(val)
+                nombre_notes.append(f"fallback_span:{note}")
+        if len(nombre_candidates) == 1:
+            nombre_val = next(iter(nombre_candidates))
+        elif len(nombre_candidates) > 1:
+            reasons.append(
+                ReviewReason(
+                    code=ReviewReasonCode.CONFLICTING_EVIDENCE,
+                    attribute="nombre",
+                    message=f"Tipos contradictorios para el mismo componente: {sorted(nombre_candidates)}.",
+                    rule_ref="GATE-EVID-01",
+                )
+            )
+        traces.append(
+            TraceStep(
+                attribute="nombre",
+                raw_literals=[e.literal for e in direct] or [raw_comp.component_span],
+                evidence_verified=bool(direct) and not unver,
+                rule_or_policy="; ".join(nombre_notes) or "SPEC-TYPE-01",
+                normalized_value=nombre_val,
+            )
+        )
+
+        # --- 2. MATERIAL ---
+        direct, ambig, unver = _filter_evidences_for_component(
+            raw_comp.attributes.get("material", []),
+            extraction.row_level_attributes.get("material", []),
+            is_single,
+        )
+        comp_evidences["material"] = direct + ambig + unver
+        material_val: Optional[str] = None
+        material_notes: list[str] = []
+        material_candidates: set[str] = set()
+        if unver:
+            reasons.append(
+                ReviewReason(
+                    code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                    attribute="material",
+                    message=f"Evidencia de material no verificada: {[e.literal for e in unver]}.",
+                    rule_ref="GATE-EVID-01",
+                )
+            )
+        for ev in direct:
+            val, note = normalize_material(ev.literal, rules)
+            material_notes.append(note)
+            if val:
+                material_candidates.add(val)
+            elif note.startswith("rejected_quality_or_standard_as_material"):
+                # Ignorar falsos positivos de columna MATERIAL que eran calidad/norma,
+                # registrando el descarte en la traza (reglas §4)
+                material_notes.append("descartado_no_es_material")
+            else:
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                        attribute="material",
+                        message=f"Literal de material no reconocible: '{ev.literal}'.",
+                        rule_ref="SPEC-MAT-01",
+                    )
+                )
+        if len(material_candidates) == 1:
+            material_val = next(iter(material_candidates))
+        elif len(material_candidates) > 1:
+            reasons.append(
+                ReviewReason(
+                    code=ReviewReasonCode.CONFLICTING_EVIDENCE,
+                    attribute="material",
+                    message=f"Materiales contradictorios: {sorted(material_candidates)}.",
+                    rule_ref="GATE-EVID-01",
+                )
+            )
+        elif not material_candidates and ambig:
+            # Solo bloquear por ámbito ambiguo si el candidato ambiguo es realmente un material metálico
+            valid_ambig_mats = [
+                ev for ev in ambig if normalize_material(ev.literal, rules)[0] is not None
+            ]
+            if valid_ambig_mats:
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.AMBIGUOUS_SCOPE,
+                        attribute="material",
+                        message=(
+                            "Material explícito con ámbito global/ambiguo en set: "
+                            f"{[e.literal for e in valid_ambig_mats]}."
+                        ),
+                        rule_ref="SPEC-SET-01",
+                    )
+                )
+        traces.append(
+            TraceStep(
+                attribute="material",
+                raw_literals=[e.literal for e in direct + ambig],
+                evidence_verified=(not unver) if (direct or ambig) else None,
+                rule_or_policy="; ".join(material_notes) or "SPEC-MAT-01 (ausente)",
+                normalized_value=material_val,
+            )
+        )
+
+        # --- 3. CALIDAD ---
+        direct, ambig, unver = _filter_evidences_for_component(
+            raw_comp.attributes.get("calidad", []),
+            extraction.row_level_attributes.get("calidad", []),
+            is_single,
+        )
+        comp_evidences["calidad"] = direct + ambig + unver
+        calidad_val: Optional[str] = None
+        calidad_orig: Optional[str] = None
+        grupo_calidad: Optional[str] = None
+        calidad_notes: list[str] = []
+
+        if unver:
+            reasons.append(
+                ReviewReason(
+                    code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                    attribute="calidad",
+                    message=f"Evidencia de calidad no verificada: {[e.literal for e in unver]}.",
+                    rule_ref="GATE-EVID-01",
+                )
+            )
+
+        # Deduplicar candidatos directos equivalentes (ej. '8.8' en DESCRIPCION y en MATERIAL para fila individual)
+        direct_parsed: list[tuple[str, Optional[str], str, str]] = []
+        for ev in direct:
+            q_val, q_grp, q_note = normalize_calidad(ev.literal, rules, full_source_context)
+            calidad_notes.append(q_note)
+            if q_val is not None:
+                direct_parsed.append((q_val, q_grp, ev.literal, q_note))
+            else:
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                        attribute="calidad",
+                        message=f"Token dudoso o no marcado como calidad: '{ev.literal}'.",
+                        rule_ref="SPEC-QUAL-01",
+                    )
+                )
+
+        if direct_parsed:
+            # Comprobar si todos pertenecen al mismo grupo o mismo grado externo
+            identities = {grp if grp is not None else val for val, grp, _, _ in direct_parsed}
+            if len(identities) == 1:
+                calidad_val, grupo_calidad, calidad_orig, _ = direct_parsed[0]
+            else:
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.CONFLICTING_EVIDENCE,
+                        attribute="calidad",
+                        message=(
+                            "Calidades contradictorias asignadas al mismo componente: "
+                            f"{[p[2] for p in direct_parsed]}."
+                        ),
+                        rule_ref="GATE-EVID-01",
+                    )
+                )
+        elif ambig:
+            # En un set (>1 componente), si solo hay calidad de ámbito global/ambiguo:
+            # NO asignar automáticamente (SPEC-SET-01 / SPEC-QUAL-01). Comprobar si al menos uno es calidad válida.
+            valid_ambig_q = [
+                ev
+                for ev in ambig
+                if normalize_calidad(ev.literal, rules, full_source_context)[0] is not None
+            ]
+            if valid_ambig_q:
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.AMBIGUOUS_SCOPE,
+                        attribute="calidad",
+                        message=(
+                            "Calidad detectada con ámbito global/ambiguo en set; "
+                            "no se propaga ni asigna automáticamente: "
+                            f"{[e.literal for e in valid_ambig_q]}."
+                        ),
+                        rule_ref="SPEC-SET-01 / SPEC-QUAL-01",
+                    )
+                )
+
+        traces.append(
+            TraceStep(
+                attribute="calidad",
+                raw_literals=[e.literal for e in direct + ambig],
+                evidence_verified=(not unver) if (direct or ambig) else None,
+                rule_or_policy="; ".join(calidad_notes) or "SPEC-QUAL-01",
+                normalized_value=(
+                    f"{calidad_val} ({grupo_calidad})"
+                    if calidad_val and grupo_calidad
+                    else calidad_val
+                ),
+            )
+        )
+
+        # --- 4. NORMA ---
+        direct, ambig, unver = _filter_evidences_for_component(
+            raw_comp.attributes.get("norma", []),
+            extraction.row_level_attributes.get("norma", []),
+            is_single,
+        )
+        comp_evidences["norma"] = direct + ambig + unver
+        norma_val: Optional[str] = None
+        norma_orig: Optional[str] = None
+        norma_notes: list[str] = []
+
+        if unver:
+            reasons.append(
+                ReviewReason(
+                    code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                    attribute="norma",
+                    message=f"Evidencia de norma no verificada: {[e.literal for e in unver]}.",
+                    rule_ref="GATE-EVID-01",
+                )
+            )
+        norma_parsed: list[tuple[str, str]] = []
+        for ev in direct:
+            n_val, n_note = normalize_norma(ev.literal, rules)
+            norma_notes.append(n_note)
+            if n_val is not None:
+                norma_parsed.append((n_val, ev.literal))
+            else:
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                        attribute="norma",
+                        message=f"Formato de norma no reconocido: '{ev.literal}'.",
+                        rule_ref="SPEC-STD-01",
+                    )
+                )
+        if norma_parsed:
+            unique_normas = {n for n, _ in norma_parsed}
+            if len(unique_normas) == 1:
+                norma_val, norma_orig = norma_parsed[0]
+            else:
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.CONFLICTING_EVIDENCE,
+                        attribute="norma",
+                        message=f"Normas contradictorias en el componente: {sorted(unique_normas)}.",
+                        rule_ref="GATE-EVID-01",
+                    )
+                )
+        elif ambig:
+            valid_ambig_normas = [
+                ev for ev in ambig if normalize_norma(ev.literal, rules)[0] is not None
+            ]
+            if valid_ambig_normas:
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.AMBIGUOUS_SCOPE,
+                        attribute="norma",
+                        message=(
+                            "Norma con ámbito global/ambiguo en set; no se propaga automáticamente: "
+                            f"{[e.literal for e in valid_ambig_normas]}."
+                        ),
+                        rule_ref="SPEC-SET-01 / SPEC-STD-01",
+                    )
+                )
+        traces.append(
+            TraceStep(
+                attribute="norma",
+                raw_literals=[e.literal for e in direct + ambig],
+                evidence_verified=(not unver) if (direct or ambig) else None,
+                rule_or_policy="; ".join(norma_notes) or "SPEC-STD-01",
+                normalized_value=norma_val,
+            )
+        )
+
+        # --- 5. ACABADO ---
+        direct, ambig, unver = _filter_evidences_for_component(
+            raw_comp.attributes.get("acabado", []),
+            extraction.row_level_attributes.get("acabado", []),
+            is_single,
+        )
+        comp_evidences["acabado"] = direct + ambig + unver
+        acabado_val: Optional[str] = None
+        acabado_notes: list[str] = []
+
+        if unver:
+            reasons.append(
+                ReviewReason(
+                    code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                    attribute="acabado",
+                    message=f"Evidencia de acabado no verificada: {[e.literal for e in unver]}.",
+                    rule_ref="GATE-EVID-01",
+                )
+            )
+        acabado_parsed: set[str] = set()
+        for ev in direct:
+            a_val, a_note = normalize_acabado(ev.literal, rules)
+            acabado_notes.append(a_note)
+            if a_val is not None:
+                acabado_parsed.add(a_val)
+            else:
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                        attribute="acabado",
+                        message=f"Acabado no reconocible en catálogo oficial: '{ev.literal}'.",
+                        rule_ref="SPEC-FIN-01",
+                    )
+                )
+        if len(acabado_parsed) == 1:
+            acabado_val = next(iter(acabado_parsed))
+        elif len(acabado_parsed) > 1:
+            reasons.append(
+                ReviewReason(
+                    code=ReviewReasonCode.CONFLICTING_EVIDENCE,
+                    attribute="acabado",
+                    message=f"Acabados contradictorios en el componente: {sorted(acabado_parsed)}.",
+                    rule_ref="GATE-EVID-01",
+                )
+            )
+        elif not direct and ambig:
+            # Política §4: Acabado global en set -> no propagar y bloquear componentes afectados
+            acabado_policy = policies.get("acabado_global_en_set", {})
+            reasons.append(
+                ReviewReason(
+                    code=ReviewReasonCode.AMBIGUOUS_SCOPE,
+                    attribute="acabado",
+                    message=(
+                        "Acabado global/ambiguo en set "
+                        f"({[e.literal for e in ambig]}): no se propaga ni se asume sin acabado."
+                    ),
+                    policy_id="acabado_global_en_set",
+                    rule_ref="SPEC-FIN-01 / POL-FIN-SET",
+                )
+            )
+            acabado_val = None
+            acabado_notes.append(f"policy.acabado_global_en_set({acabado_policy.get('action')})")
+        elif not direct and not ambig and not unver:
+            # Ausencia real verificada = vacío válido ("")
+            acabado_val = ""
+            acabado_notes.append("SPEC-FIN-01 (ausencia real = vacío válido)")
+
+        traces.append(
+            TraceStep(
+                attribute="acabado",
+                raw_literals=[e.literal for e in direct + ambig],
+                evidence_verified=(not unver) if (direct or ambig) else True,
+                rule_or_policy="; ".join(acabado_notes) or "SPEC-FIN-01",
+                normalized_value=acabado_val,
+            )
+        )
+
+        # --- 6. MEDIDA (paso 1: explícita por componente) ---
+        direct_med, ambig_med, unver_med = _filter_evidences_for_component(
+            raw_comp.attributes.get("medida", []),
+            extraction.row_level_attributes.get("medida", []),
+            is_single,
+        )
+        comp_evidences["medida"] = direct_med + ambig_med + unver_med
+        medida_val: Optional[str] = None
+        medida_notes: list[str] = []
+        if unver_med:
+            reasons.append(
+                ReviewReason(
+                    code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                    attribute="medida",
+                    message=f"Evidencia de medida no verificada: {[e.literal for e in unver_med]}.",
+                    rule_ref="GATE-EVID-01",
+                )
+            )
+        medida_parsed: set[str] = set()
+        for ev in direct_med:
+            m_diam, m_len, m_lunit, m_fmt = parse_medida_literal(ev.literal)
+            medida_notes.append(f"{m_fmt}:{ev.literal}->{m_diam}")
+            if m_diam is not None:
+                medida_parsed.add(m_diam)
+                if m_len is not None and idx not in embedded_lengths:
+                    embedded_lengths[idx] = (m_len, m_lunit, m_fmt)
+            else:
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                        attribute="medida",
+                        message=f"Formato de medida no reconocible: '{ev.literal}'.",
+                        rule_ref="SPEC-DIM-01",
+                    )
+                )
+        if len(medida_parsed) == 1:
+            medida_val = next(iter(medida_parsed))
+            explicit_medida_indices.append(idx)
+        elif len(medida_parsed) > 1:
+            reasons.append(
+                ReviewReason(
+                    code=ReviewReasonCode.CONFLICTING_EVIDENCE,
+                    attribute="medida",
+                    message=f"Medidas contradictorias en el componente: {sorted(medida_parsed)}.",
+                    rule_ref="GATE-EVID-01",
+                )
+            )
+
+        traces.append(
+            TraceStep(
+                attribute="medida",
+                raw_literals=[e.literal for e in direct_med + ambig_med],
+                evidence_verified=(not unver_med) if (direct_med or ambig_med) else None,
+                rule_or_policy="; ".join(medida_notes) or "SPEC-DIM-01",
+                normalized_value=medida_val,
+            )
+        )
+
+        # --- 7. LONGITUD ---
+        direct_len, ambig_len, unver_len = _filter_evidences_for_component(
+            raw_comp.attributes.get("longitud", []),
+            extraction.row_level_attributes.get("longitud", []),
+            is_single,
+        )
+        comp_evidences["longitud"] = direct_len + ambig_len + unver_len
+        not_applicable_types = set(rules["longitud"]["not_applicable_for"])
+        longitud_val: Optional[str] = None
+        unidad_longitud: Optional[str] = None
+        len_notes: list[str] = []
+
+        if nombre_val in not_applicable_types:
+            # Tuercas y arandelas: N/A (ignorar MEDIDA de fila que corresponde al tornillo del set)
+            longitud_val = "N/A"
+            unidad_longitud = None
+            len_notes.append("SPEC-LEN-01 (longitud N/A para tuerca/arandela)")
+        else:
+            if unver_len:
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                        attribute="longitud",
+                        message=f"Evidencia de longitud no verificada: {[e.literal for e in unver_len]}.",
+                        rule_ref="GATE-EVID-01",
+                    )
+                )
+            len_candidates: list[tuple[str, Optional[str], str]] = []
+            for ev in direct_len:
+                lv, lu, lfmt = parse_longitud_literal(ev.literal)
+                len_notes.append(f"{lfmt}:{ev.literal}->{lv}{lu or ''}")
+                if lv is not None:
+                    len_candidates.append((lv, lu, lfmt))
+                else:
+                    reasons.append(
+                        ReviewReason(
+                            code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                            attribute="longitud",
+                            message=f"No se pudo interpretar la longitud '{ev.literal}'.",
+                            rule_ref="SPEC-LEN-01",
+                        )
+                    )
+
+            # También incorporar longitud embebida en la medida directa del componente (ej. M20x90)
+            if idx in embedded_lengths:
+                elv, elu, efmt = embedded_lengths[idx]
+                if elv is not None:
+                    len_candidates.append((elv, elu, efmt))
+                    len_notes.append(f"embedded_{efmt}:{elv}{elu or ''}")
+
+            # Si es el único componente aplicable a longitud en el set y la columna MEDIDA trae MxL o pulgadas X L
+            if not len_candidates and ambig_len:
+                applicable_count = sum(
+                    1
+                    for rc in extraction.components
+                    if normalize_nombre(
+                        (rc.attributes.get("nombre") or [None])[0].literal
+                        if rc.attributes.get("nombre")
+                        else rc.component_span,
+                        rules,
+                    )[0]
+                    not in not_applicable_types
+                )
+                if applicable_count == 1:
+                    for ev in ambig_len:
+                        lv, lu, lfmt = parse_longitud_literal(ev.literal)
+                        if lv is not None:
+                            len_candidates.append((lv, lu, f"row_single_applicable:{lfmt}"))
+                            len_notes.append(f"row_single_applicable:{ev.literal}")
+
+            if len_candidates:
+                unique_vals = {lv for lv, _, _ in len_candidates}
+                if len(unique_vals) > 1:
+                    reasons.append(
+                        ReviewReason(
+                            code=ReviewReasonCode.CONFLICTING_EVIDENCE,
+                            attribute="longitud",
+                            message=f"Longitudes contradictorias: {sorted(unique_vals)}.",
+                            rule_ref="GATE-EVID-01",
+                        )
+                    )
+                else:
+                    longitud_val = next(iter(unique_vals))
+                    explicit_units = {lu for _, lu, _ in len_candidates if lu is not None}
+                    if len(explicit_units) > 1:
+                        reasons.append(
+                            ReviewReason(
+                                code=ReviewReasonCode.CONFLICTING_EVIDENCE,
+                                attribute="longitud",
+                                message=f"Unidades de longitud contradictorias: {sorted(explicit_units)}.",
+                                rule_ref="GATE-EVID-01",
+                            )
+                        )
+                    elif len(explicit_units) == 1:
+                        unidad_longitud = next(iter(explicit_units))
+                    else:
+                        # Longitud sin unidad explícita -> aplicar políticas §4
+                        is_metric_comp = bool(medida_val and medida_val.startswith("M"))
+                        is_imperial_comp = bool(medida_val and medida_val.endswith('"'))
+                        has_mxl_source = bool(
+                            _METRIC_MX_L_RE.search(row.descripcion)
+                            or _METRIC_MX_L_RE.search(row.medida_col)
+                        )
+                        if is_metric_comp and has_mxl_source:
+                            metric_pol = policies.get("longitud_sin_unidad_metrica", {})
+                            if metric_pol.get("action") == "assume_mm":
+                                unidad_longitud = "mm"
+                                len_notes.append(
+                                    "policy.longitud_sin_unidad_metrica(assume_mm, propuesta)"
+                                )
+                            else:
+                                reasons.append(
+                                    ReviewReason(
+                                        code=ReviewReasonCode.POLICY_UNDEFINED,
+                                        attribute="longitud",
+                                        message="Longitud métrica sin unidad explícita.",
+                                        policy_id="longitud_sin_unidad_metrica",
+                                    )
+                                )
+                        elif is_imperial_comp:
+                            reasons.append(
+                                ReviewReason(
+                                    code=ReviewReasonCode.POLICY_UNDEFINED,
+                                    attribute="longitud",
+                                    message=(
+                                        f"Longitud '{longitud_val}' sin unidad explícita en componente "
+                                        f"en pulgadas ({medida_val}); requiere confirmación de unidad."
+                                    ),
+                                    policy_id="longitud_sin_unidad_pulgadas",
+                                    rule_ref="POL-LEN-UNIT",
+                                )
+                            )
+                        else:
+                            reasons.append(
+                                ReviewReason(
+                                    code=ReviewReasonCode.POLICY_UNDEFINED,
+                                    attribute="longitud",
+                                    message=f"Longitud '{longitud_val}' sin unidad explícita.",
+                                    policy_id="longitud_sin_unidad_pulgadas",
+                                )
+                            )
+
+        traces.append(
+            TraceStep(
+                attribute="longitud",
+                raw_literals=[e.literal for e in direct_len + ambig_len],
+                evidence_verified=(not unver_len) if (direct_len or ambig_len) else None,
+                rule_or_policy="; ".join(len_notes) or "SPEC-LEN-01",
+                normalized_value=(
+                    f"{longitud_val} {unidad_longitud}".strip()
+                    if longitud_val and unidad_longitud
+                    else longitud_val
+                ),
+            )
+        )
+
+        # --- CANTIDADES Y MULTIPLICIDAD ---
+        multiplicador: Optional[float] = None
+        cantidad_final: Optional[float] = None
+        qty_note = ""
+
+        if row.ingestion_errors:
+            reasons.append(
+                ReviewReason(
+                    code=ReviewReasonCode.INVALID_QUANTITY,
+                    attribute="cantidad_final",
+                    message="; ".join(row.ingestion_errors),
+                    rule_ref="GATE-ING-01",
+                )
+            )
+
+        if raw_comp.multiplicity_literal:
+            if (
+                raw_comp.multiplicity_evidence is not None
+                and raw_comp.multiplicity_evidence.verified is False
+            ):
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.EXTRACTION_UNCERTAIN,
+                        attribute="cantidad_final",
+                        message=(
+                            "Multiplicidad no verificada en origen: "
+                            f"'{raw_comp.multiplicity_literal}'."
+                        ),
+                        rule_ref="GATE-EVID-01",
+                    )
+                )
+            else:
+                mult_val, m_note = parse_multiplicity_literal(raw_comp.multiplicity_literal)
+                qty_note = m_note
+                if mult_val is not None:
+                    multiplicador = mult_val
+                else:
+                    reasons.append(
+                        ReviewReason(
+                            code=ReviewReasonCode.INVALID_QUANTITY,
+                            attribute="cantidad_final",
+                            message=f"Multiplicidad no válida: '{raw_comp.multiplicity_literal}' ({m_note}).",
+                            rule_ref="GATE-QTY-01",
+                        )
+                    )
+        else:
+            primary_count = sum(1 for c in extraction.components if c.role == "primary")
+            if is_single or (raw_comp.role == "primary" and primary_count == 1):
+                multiplicador = 1.0
+                qty_note = "policy.multiplicidad_principal_por_defecto(1)"
+            else:
+                # Secundario sin multiplicidad explícita -> política §4
+                multiplicador = None
+                qty_note = "policy.multiplicidad_secundaria_ausente(review)"
+                reasons.append(
+                    ReviewReason(
+                        code=ReviewReasonCode.POLICY_UNDEFINED,
+                        attribute="cantidad_final",
+                        message=(
+                            "Componente secundario sin multiplicidad explícita en el MTO; "
+                            "cantidad final nula hasta confirmación."
+                        ),
+                        policy_id="multiplicidad_secundaria_ausente",
+                        rule_ref="POL-MULT-SEC",
+                    )
+                )
+
+        if row.quantity is not None and row.quantity > 0 and multiplicador is not None:
+            cantidad_final = row.quantity * multiplicador
+
+        traces.append(
+            TraceStep(
+                attribute="cantidad_final",
+                raw_literals=(
+                    [raw_comp.multiplicity_literal] if raw_comp.multiplicity_literal else []
+                ),
+                evidence_verified=(
+                    raw_comp.multiplicity_evidence.verified
+                    if raw_comp.multiplicity_evidence is not None
+                    else True
+                ),
+                rule_or_policy=qty_note or "GATE-QTY-01",
+                normalized_value=(
+                    f"{cantidad_final:g} {row.unit or ''}".strip()
+                    if cantidad_final is not None
+                    else None
+                ),
+            )
+        )
+
+        normalized_list.append(
+            NormalizedComponent(
+                source_id=row.source_id,
+                component_id=raw_comp.component_id,
+                row_index=row.row_index,
+                component_index=idx,
+                sheet=row.sheet,
+                row_number=row.row_number,
+                item=row.item,
+                role=raw_comp.role,
+                component_span=raw_comp.component_span,
+                nombre=nombre_val,
+                material=material_val,
+                calidad=calidad_val,
+                calidad_original=calidad_orig,
+                grupo_calidad=grupo_calidad,
+                medida=medida_val,
+                longitud=longitud_val,
+                unidad_longitud=unidad_longitud,
+                norma=norma_val,
+                norma_original=norma_orig,
+                acabado=acabado_val,
+                multiplicador=multiplicador,
+                cantidad_original=row.quantity,
+                cantidad_final=cantidad_final,
+                unidad=row.unit,
+                review_reasons=reasons,
+                trace=traces,
+                evidences=comp_evidences,
+                policy_version=policy_version,
+                rules_version=rules_version,
+            )
+        )
+
+    # --- PASO 2 DE MEDIDA: Extrapolación controlada dentro del set (SPEC-SET-01) ---
+    # Extrapolar EXCLUSIVAMENTE cuando exactamente UN componente del set tiene medida explícita.
+    if len(normalized_list) > 1:
+        missing_med_indices = [
+            i for i, c in enumerate(normalized_list) if c.medida is None
+        ]
+        if missing_med_indices:
+            if len(explicit_medida_indices) == 1:
+                src_idx = explicit_medida_indices[0]
+                src_comp = normalized_list[src_idx]
+                extrapolated_med = src_comp.medida
+                for target_idx in missing_med_indices:
+                    target = normalized_list[target_idx]
+                    target.medida = extrapolated_med
+                    # Actualizar traza de medida
+                    for step in target.trace:
+                        if step.attribute == "medida":
+                            step.rule_or_policy = (
+                                f"SPEC-SET-01 (extrapolada desde {src_comp.component_id})"
+                            )
+                            step.normalized_value = extrapolated_med
+                            step.note = f"Única fuente de medida en el set: {extrapolated_med}"
+                            break
+            elif len(explicit_medida_indices) > 1:
+                # Varias fuentes explícitas y otro componente sin medida -> NO extender regla (SPEC-SET-01)
+                for target_idx in missing_med_indices:
+                    normalized_list[target_idx].review_reasons.append(
+                        ReviewReason(
+                            code=ReviewReasonCode.POLICY_UNDEFINED,
+                            attribute="medida",
+                            message=(
+                                "Existen varias fuentes de medida en el set y este componente "
+                                "no tiene medida explícita; no se extrapola sin política aprobada."
+                            ),
+                            rule_ref="SPEC-SET-01 (extrapolación de fuente única)",
+                        )
+                    )
+            else:
+                # Ningún componente tiene medida local, pero puede existir medida global en fila
+                row_med_evs = extraction.row_level_attributes.get("medida", [])
+                if row_med_evs:
+                    for target_idx in missing_med_indices:
+                        normalized_list[target_idx].review_reasons.append(
+                            ReviewReason(
+                                code=ReviewReasonCode.AMBIGUOUS_SCOPE,
+                                attribute="medida",
+                                message=(
+                                    "Medida presente solo a nivel de fila en un set sin asignación "
+                                    f"a un componente concreto: {[e.literal for e in row_med_evs]}."
+                                ),
+                                rule_ref="GATE-QTY-01",
+                            )
+                        )
+
+    return normalized_list
