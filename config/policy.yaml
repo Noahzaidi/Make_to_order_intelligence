@@ -1,0 +1,77 @@
+policy_version: "0.1.0-provisional"
+status: "propuesta"
+owner: "Gobernanza de Compras e Ingeniería (pendiente de aprobación)"
+note: >
+  Las políticas marcadas como 'propuesta' gobiernan los casos abiertos donde la
+  especificación de catálogo no fija un comportamiento único. Requieren validación
+  formal de Compras antes de activar aprobaciones automáticas en producción.
+
+policies:
+  material_ausente:
+    action: "review"
+    reason_code: "POLICY_UNDEFINED"
+    status: "propuesta"
+    rationale: >
+      No derivar material base desde calidad ni norma sin tabla autorizada por Compras.
+      Aprobar sin material explícito incumple el principio de no inferir datos ausentes.
+    business_question: "¿Es obligatorio el material base para emitir RFQ? ¿Existe una tabla autorizada para derivarlo desde calidad o norma?"
+
+  norma_ausente:
+    action: "review"
+    reason_code: "POLICY_UNDEFINED"
+    status: "propuesta"
+    rationale: >
+      Sin norma no se distingue el subtipo de catálogo (hexagonal vs Allen, autoblocante, etc.).
+    business_question: "¿Puede comprarse un componente de tornillería sin norma especificada en el MTO?"
+
+  longitud_sin_unidad_metrica:
+    action: "assume_mm"
+    status: "propuesta"
+    rationale: >
+      En formatos métricos explícitos MxL (p. ej. M20x90, M12 x 50), se interpreta L en mm
+      por convención explícita y trazada.
+    business_question: "¿Es L siempre milímetros en formatos métricos MxL?"
+
+  longitud_sin_unidad_pulgadas:
+    action: "review"
+    reason_code: "POLICY_UNDEFINED"
+    status: "propuesta"
+    rationale: >
+      En formatos en pulgadas con longitud sin unidad (p. ej. 7/8\" X 130 LG), el valor numérico
+      podría estar en mm o pulgadas según ingeniería; se bloquea hasta confirmación.
+    business_question: "En espárragos en pulgadas como '7/8\" X 130 LG', ¿la longitud sin unidad es siempre mm?"
+
+  acabado_global_en_set:
+    action: "block_affected"
+    reason_code: "AMBIGUOUS_SCOPE"
+    status: "propuesta"
+    rationale: >
+      La especificación prohíbe mezclar materiales con y sin acabado y solo autoriza extrapolar
+      medida. Un acabado global o de ámbito ambiguo en un set bloquea los componentes afectados.
+    business_question: "Cuando el acabado se escribe una vez al final de un set, ¿aplica a todos los componentes o solo al principal?"
+
+  multiplicidad_secundaria_ausente:
+    action: "review"
+    reason_code: "POLICY_UNDEFINED"
+    status: "propuesta"
+    rationale: >
+      No se asume multiplicador 1 en componentes secundarios sin cantidad explícita (p. ej. 'with NUT').
+      La cantidad final queda nula hasta confirmación humana.
+    business_question: "En 'with NUT' o 'con tuerca y arandela' sin número, ¿equivale siempre a 1 unidad por set?"
+
+  multiplicidad_principal_por_defecto:
+    action: "assume_one"
+    status: "propuesta"
+    rationale: >
+      Convención por defecto: el componente principal de un set o línea individual
+      inequívocamente singular toma multiplicador 1.
+    business_question: "¿El componente principal de un set o línea individual tiene siempre multiplicador 1 salvo indicación contraria?"
+
+  coherencia_tuerca_calidad_tornillo:
+    action: "review"
+    reason_code: "POLICY_UNDEFINED"
+    status: "propuesta"
+    rationale: >
+      Las calidades 8 y 10 aplican solo a tuercas; para el caso inverso
+      (tuerca con calidad de tornillo 8.8, 10.9 o 12.9) se envía a revisión por seguridad.
+    business_question: "¿Es inválida una tuerca especificada con calidad 8.8 / 10.9 / 12.9 o debe normalizarse a 8 / 10?"

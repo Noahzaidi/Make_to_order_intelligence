@@ -1,0 +1,44 @@
+pricing_version: "2026-12-09"
+source_url: "https://platform.claude.com/docs/en/about-claude/pricing"
+fetched_date: "2026-12-09"
+exchange_rate:
+  base: "USD"
+  quote: "EUR"
+  eur_per_usd: 0.921999
+  usd_per_eur: 1.0846
+  rate_date: "2026-12-08"
+  source_url: "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/eurofxref-graph-usd.en.html"
+  note: "Tipo de cambio de referencia del BCE (1 EUR = 1.0846 USD el 2026-12-08)."
+
+# Tarifas en USD por millón de tokens (MTok) para prompts <= 100.000 tokens
+models:
+  claude-haiku-5-5:
+    input_per_mtok_usd: 0.10
+    output_per_mtok_usd: 0.50
+    cache_write_5m_per_mtok_usd: 0.125
+    cache_read_per_mtok_usd: 0.01
+  claude-haiku-4-5-20251001:
+    input_per_mtok_usd: 1.00
+    output_per_mtok_usd: 5.00
+    cache_write_5m_per_mtok_usd: 1.25
+    cache_read_per_mtok_usd: 0.10
+  claude-haiku-4-5:
+    input_per_mtok_usd: 1.00
+    output_per_mtok_usd: 5.00
+    cache_write_5m_per_mtok_usd: 1.25
+    cache_read_per_mtok_usd: 0.10
+  claude-sonnet-5-5:
+    input_per_mtok_usd: 2.00
+    output_per_mtok_usd: 10.00
+    cache_write_5m_per_mtok_usd: 2.50
+    cache_read_per_mtok_usd: 0.10
+  claude-sonnet-4-6:
+    input_per_mtok_usd: 3.00
+    output_per_mtok_usd: 15.00
+    cache_write_5m_per_mtok_usd: 3.75
+    cache_read_per_mtok_usd: 0.30
+  claude-opus-5-5:
+    input_per_mtok_usd: 4.00
+    output_per_mtok_usd: 20.00
+    cache_write_5m_per_mtok_usd: 5.00
+    cache_read_per_mtok_usd: 0.20

@@ -1,0 +1,211 @@
+rules_version: "1.0.0"
+source_document: "Industrial Bolting Specification v1.0 (DIN / ISO / EN / ASTM)"
+
+# 1. Nombre / Descripción del componente
+nombre:
+  canonical_values:
+    - TORNILLO
+    - TUERCA
+    - ARANDELA
+    - VARILLA ROSCADA
+    - ESPARRAGO
+  # Alias canónicos de catálogo (el normalizador aplica además concordancia
+  # plural/acentos y omisión de subtipos descriptivos como hexagonal/Allen/autoblocante)
+  aliases:
+    "THREADED ROD": "VARILLA ROSCADA"
+    "VARILLA ROSCADA": "VARILLA ROSCADA"
+    "STUD BOLT": "ESPARRAGO"
+    "STUD": "ESPARRAGO"
+    "ESPARRAGO": "ESPARRAGO"
+    "SCREW": "TORNILLO"
+    "BOLT": "TORNILLO"
+    "TORNILLO": "TORNILLO"
+    "NUT": "TUERCA"
+    "TUERCA": "TUERCA"
+    "WASHER": "ARANDELA"
+    "ARANDELA": "ARANDELA"
+  plural_aliases:
+    "THREADED RODS": "VARILLA ROSCADA"
+    "VARILLAS ROSCADAS": "VARILLA ROSCADA"
+    "STUD BOLTS": "ESPARRAGO"
+    "STUDS": "ESPARRAGO"
+    "ESPARRAGOS": "ESPARRAGO"
+    "SCREWS": "TORNILLO"
+    "BOLTS": "TORNILLO"
+    "TORNILLOS": "TORNILLO"
+    "NUTS": "TUERCA"
+    "TUERCAS": "TUERCA"
+    "WASHERS": "ARANDELA"
+    "ARANDELAS": "ARANDELA"
+
+# Sección 4 · Material
+material:
+  # Orden importa: evaluar INOX antes que AC para que 'ACERO INOXIDABLE' -> INOX
+  aliases:
+    "ACERO INOXIDABLE": "INOX"
+    "STAINLESS STEEL": "INOX"
+    "INOXIDABLE": "INOX"
+    "STAINLESS": "INOX"
+    "INOX": "INOX"
+    "ACERO AL CARBONO": "AC"
+    "CARBON STEEL": "AC"
+    "ACERO CARBONO": "AC"
+    "ACERO": "AC"
+    "STEEL": "AC"
+    "AC": "AC"
+  other_explicit_metals:
+    - "LATON"
+    - "BRASS"
+    - "BRONCE"
+    - "BRONZE"
+    - "COBRE"
+    - "COPPER"
+    - "ALUMINIO"
+    - "ALUMINUM"
+    - "ALUMINIUM"
+    - "TITANIO"
+    - "TITANIUM"
+    - "MONEL"
+    - "INCONEL"
+    - "HASTELLOY"
+    - "DUPLEX"
+    - "SUPERDUPLEX"
+    - "HIERRO"
+    - "IRON"
+    - "NIQUEL"
+    - "NICKEL"
+
+# Sección 5 · Calidad
+calidad:
+  groups:
+    G1:
+      values: ["A2", "A2-70", "18-8", "304"]
+    G2:
+      values: ["A2-80"]
+    G3:
+      values: ["A4", "A4-70", "316"]
+    G4:
+      values: ["A4-80"]
+    G5:
+      values: ["8.8", "GRADE 5", "GRADO 5"]
+    G6:
+      values: ["10.9", "GRADE 8", "GRADO 8"]
+    G7:
+      values: ["12.9"]
+    G8:
+      values: ["8"]
+      only_applicable_to: ["TUERCA"]
+    G9:
+      values: ["10"]
+      only_applicable_to: ["TUERCA"]
+    G10:
+      values: ["100HV"]
+    G11:
+      values: ["140HV"]
+    G12:
+      values: ["160HV"]
+    G13:
+      values: ["200HV"]
+    G14:
+      values: ["300HV"]
+  # Prefijos que identifican explícitamente un grado externo o calidad marcada (p. ej. GR B7, GR 2H, calidad 8)
+  external_grade_prefixes:
+    - "CALIDAD"
+    - "QUALITY"
+    - "GR."
+    - "GR"
+    - "GRADE"
+    - "GRADO"
+    - "CLASE"
+    - "CLASS"
+    - "CL."
+    - "CL"
+
+# Sección 7 · Longitud
+longitud:
+  not_applicable_for:
+    - "TUERCA"
+    - "ARANDELA"
+  required_for:
+    - "TORNILLO"
+    - "ESPARRAGO"
+    - "VARILLA ROSCADA"
+  valid_units:
+    - "mm"
+    - "\""
+
+# Sección 8 · Norma
+norma:
+  expected_prefixes:
+    - "DIN EN"
+    - "DIN"
+    - "ISO"
+    - "EN"
+    - "ASME"
+    - "ASTM"
+    - "MSS SP"
+  equivalences:
+    "DIN 84": "ISO 1207"
+    "DIN 440": "ISO 7094"
+    "DIN 603": "ISO 8677"
+    "DIN 912": "ISO 4762"
+    "DIN 913": "ISO 4026"
+    "DIN 916": "ISO 4029"
+    "DIN 931": "ISO 4014"
+    "DIN 933": "ISO 4017"
+    "DIN 934": "ISO 4032"
+    "DIN 935": "ISO 7035"
+    "DIN 936": "ISO 4035"
+    "DIN 960": "ISO 8765"
+    "DIN 961": "ISO 1665"
+    "DIN 963": "ISO 2009"
+    "DIN 965": "ISO 7046"
+    "DIN 980": "ISO 7042"
+    "DIN 982": "ISO 7040"
+    "DIN 985": "ISO 10511"
+    "DIN 6923": "EN 1661"
+    "DIN 7981 C-H": "ISO 7049"
+    "DIN 7982 C-H": "ISO 7050"
+    "DIN 7985": "ISO 7045"
+    "DIN 7991": "ISO 10642"
+    "DIN 9021": "ISO 7093"
+    "DIN 125": "ISO 7089"
+    "DIN 125 A": "ISO 7089"
+
+# Sección 9 · Acabado
+acabado:
+  canonical_values:
+    - "GEOMET"
+    - "DACROMET"
+    - "GALVANIZADO EN CALIENTE"
+    - "CINCADO"
+    - "PAVONADO"
+    - "FOSFATADO"
+    - "BICROMATADO"
+  aliases:
+    "GEOMET": "GEOMET"
+    "DACROMET": "DACROMET"
+    "GALVANIZADO EN CALIENTE": "GALVANIZADO EN CALIENTE"
+    "GALVANIZADA EN CALIENTE": "GALVANIZADO EN CALIENTE"
+    "HOT DIP GALVANIZED": "GALVANIZADO EN CALIENTE"
+    "GALVA": "GALVANIZADO EN CALIENTE"
+    "HDG": "GALVANIZADO EN CALIENTE"
+    "CINCADO": "CINCADO"
+    "CINCADA": "CINCADO"
+    "ZINCADO": "CINCADO"
+    "ZINCADA": "CINCADO"
+    "ZN": "CINCADO"
+    "ZP": "CINCADO"
+    "ZINC PLATED": "CINCADO"
+    "PAVONADO": "PAVONADO"
+    "PAVONADA": "PAVONADO"
+    "BL": "PAVONADO"
+    "NEGRO": "PAVONADO"
+    "NEGRA": "PAVONADO"
+    "FOSFATADO": "FOSFATADO"
+    "FOSFATADA": "FOSFATADO"
+    "PHOSPHATED": "FOSFATADO"
+    "BICROMATADO": "BICROMATADO"
+    "BICROMATADA": "BICROMATADO"
+    "YZP": "BICROMATADO"
+    "YELLOW ZINC PLATED": "BICROMATADO"
