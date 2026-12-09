@@ -239,3 +239,213 @@ def test_export_sheets_separation_and_formula_injection_sanitization(tmp_path: P
     ws_rev = wb["Revision_manual"]
     assert ws_rev.max_row == 3
     wb.close()
+
+
+def test_human_edit_preserves_ingestion_unit_row_composition_and_untouched_blockers(
+    tmp_path: Path,
+) -> None:
+    # 1. Row with unauthorized unit 'kg' (GATE-ING-01) must NEVER become RESUELTA on human edit
+    xlsx_kg = _make_xlsx(
+        [
+            ["ITEM", "DESCRIPCION", "MATERIAL", "MEDIDA", "CANT.", "UD"],
+            ["KG-1", "Tornillo acero DIN 933 M10x40 mm, 8.8", "acero", "M10x40", 10, "kg"],
+        ]
+    )
+
+    def bolt_handler(row: SourceRow) -> LLMRowExtraction:
+        return LLMRowExtraction(
+            components=[
+                LLMRawComponent(
+                    component_span="Tornillo acero DIN 933 M10x40 mm, 8.8",
+                    role="primary",
+                    attributes=LLMRawAttributes(
+                        nombre=[_ev("DESCRIPCION", "Tornillo")],
+                        material=[_ev("DESCRIPCION", "acero")],
+                        norma=[_ev("DESCRIPCION", "DIN 933")],
+                        medida=[_ev("DESCRIPCION", "M10x40 mm")],
+                        calidad=[_ev("DESCRIPCION", "8.8")],
+                    ),
+                )
+            ]
+        )
+
+    _, res_kg = run_pipeline_from_excel(xlsx_kg, extractor=FakeExtractor(bolt_handler), runs_dir=tmp_path)
+    comp_kg = res_kg.components[0]
+    assert comp_kg.status == ComponentStatus.REVISION_MANUAL
+    assert comp_kg.unidad is None
+    assert comp_kg.cantidad_final is None
+
+    edited_kg = apply_human_edit_and_revalidate(
+        comp_kg,
+        {"acabado": "CINCADO", "multiplicador": 2},
+        author="comprador_local",
+        reason="Intento de editar acabado en fila con unidad kg",
+        rules=RULES,
+        policy=POLICY,
+    )
+    assert edited_kg.status == ComponentStatus.REVISION_MANUAL
+    assert edited_kg.cantidad_final is None
+    assert any(
+        r.code == ReviewReasonCode.INVALID_QUANTITY and r.rule_ref == "GATE-ING-01"
+        for r in edited_kg.review_reasons
+    )
+
+    # 2. Row with composition uncertainty (attribute=None) stays blocked when editing unrelated attribute
+    xlsx_comp = _make_xlsx(
+        [
+            ["ITEM", "DESCRIPCION", "MATERIAL", "MEDIDA", "CANT.", "UD"],
+            ["SET-1", "Tornillo acero DIN 933 M10x40 mm, 8.8 con 2 tuercas", "acero", "M10x40", 10, "uds"],
+        ]
+    )
+    _, res_comp = run_pipeline_from_excel(
+        xlsx_comp, extractor=FakeExtractor(bolt_handler), runs_dir=tmp_path
+    )
+    comp_unc = res_comp.components[0]
+    assert comp_unc.status == ComponentStatus.REVISION_MANUAL
+    assert any(r.attribute is None for r in comp_unc.review_reasons)
+
+    edited_unc = apply_human_edit_and_revalidate(
+        comp_unc,
+        {"acabado": "CINCADO"},
+        author="comprador_local",
+        reason="Solo se tocó el acabado, composición sigue incompleta",
+        rules=RULES,
+        policy=POLICY,
+    )
+    assert edited_unc.status == ComponentStatus.REVISION_MANUAL
+    assert any(r.attribute is None for r in edited_unc.review_reasons)
+
+    # 3. Unverified evidence on an untouched attribute ('medida') stays blocked when editing 'acabado'
+    xlsx_unver = _make_xlsx(
+        [
+            ["ITEM", "DESCRIPCION", "MATERIAL", "MEDIDA", "CANT.", "UD"],
+            ["U-1", "Tornillo acero DIN 933 M10x40 mm, 8.8", "acero", "M10x40", 10, "uds"],
+        ]
+    )
+
+    def unver_handler(row: SourceRow) -> LLMRowExtraction:
+        return LLMRowExtraction(
+            components=[
+                LLMRawComponent(
+                    component_span="Tornillo acero DIN 933 M10x40 mm, 8.8",
+                    role="primary",
+                    attributes=LLMRawAttributes(
+                        nombre=[_ev("DESCRIPCION", "Tornillo")],
+                        material=[_ev("DESCRIPCION", "acero")],
+                        norma=[_ev("DESCRIPCION", "DIN 933")],
+                        medida=[
+                            _ev("DESCRIPCION", "M10x40 mm"),
+                            _ev("DESCRIPCION", "M99"),  # Hallucinated unverified measure
+                        ],
+                        calidad=[_ev("DESCRIPCION", "8.8")],
+                    ),
+                )
+            ]
+        )
+
+    _, res_u = run_pipeline_from_excel(
+        xlsx_unver, extractor=FakeExtractor(unver_handler), runs_dir=tmp_path
+    )
+    comp_u = res_u.components[0]
+    assert comp_u.medida == "M10"
+    assert comp_u.status == ComponentStatus.REVISION_MANUAL
+    edited_u = apply_human_edit_and_revalidate(
+        comp_u,
+        {"acabado": "CINCADO"},
+        author="comprador_local",
+        reason="Edición solo de acabado sin resolver medida no verificada",
+        rules=RULES,
+        policy=POLICY,
+    )
+    assert edited_u.status == ComponentStatus.REVISION_MANUAL
+    assert any(
+        r.code == ReviewReasonCode.EXTRACTION_UNCERTAIN and r.attribute == "medida"
+        for r in edited_u.review_reasons
+    )
+
+
+def test_benchmark_fails_fast_on_unpriced_model_and_halts_on_unmeasured_cost(tmp_path: Path) -> None:
+    import pytest
+
+    from scripts.benchmark import run_benchmark
+
+    xlsx_path = tmp_path / "bench.xlsx"
+    xlsx_path.write_bytes(
+        _make_xlsx(
+            [
+                ["ITEM", "DESCRIPCION", "MATERIAL", "MEDIDA", "CANT.", "UD"],
+                ["1", "Tornillo acero DIN 933 M10x40 mm, 8.8", "acero", "M10x40", 10, "uds"],
+                ["2", "Tornillo acero DIN 933 M10x40 mm, 8.8", "acero", "M10x40", 10, "uds"],
+                ["3", "Tornillo acero DIN 933 M10x40 mm, 8.8", "acero", "M10x40", 10, "uds"],
+                ["4", "Tornillo acero DIN 933 M10x40 mm, 8.8", "acero", "M10x40", 10, "uds"],
+            ]
+        )
+    )
+
+    calls = 0
+
+    def counting_handler(row: SourceRow) -> LLMRowExtraction:
+        nonlocal calls
+        calls += 1
+        return LLMRowExtraction(
+            components=[
+                LLMRawComponent(
+                    component_span="Tornillo acero DIN 933 M10x40 mm, 8.8",
+                    role="primary",
+                    attributes=LLMRawAttributes(
+                        nombre=[_ev("DESCRIPCION", "Tornillo")],
+                        material=[_ev("DESCRIPCION", "acero")],
+                        norma=[_ev("DESCRIPCION", "DIN 933")],
+                        medida=[_ev("DESCRIPCION", "M10x40 mm")],
+                        calidad=[_ev("DESCRIPCION", "8.8")],
+                    ),
+                )
+            ]
+        )
+
+    # 1. Unpriced model must fail fast BEFORE calling the extractor on any batch
+    with pytest.raises(ValueError, match="no tiene tarifa configurada"):
+        run_benchmark(
+            rows=4,
+            dataset_path=xlsx_path,
+            batch_size=2,
+            concurrency=1,
+            max_budget_usd=1.0,
+            model_id="unpriced-model-v99",
+            output_dir=tmp_path / "out1",
+            extractor=FakeExtractor(counting_handler),
+        )
+    assert calls == 0
+
+    # 2. Non-positive budget must fail fast
+    with pytest.raises(ValueError, match="max_budget_usd"):
+        run_benchmark(
+            rows=4,
+            dataset_path=xlsx_path,
+            batch_size=2,
+            concurrency=1,
+            max_budget_usd=0.0,
+            model_id="claude-haiku-5-5",
+            output_dir=tmp_path / "out2",
+            extractor=FakeExtractor(counting_handler),
+        )
+    assert calls == 0
+
+    # 3. Priced model whose extractor reports 0 tokens (unmeasured cost) must halt after batch 1
+    report = run_benchmark(
+        rows=4,
+        dataset_path=xlsx_path,
+        batch_size=2,
+        concurrency=1,
+        max_budget_usd=1.0,
+        model_id="claude-haiku-5-5",
+        output_dir=tmp_path / "out3",
+        extractor=FakeExtractor(counting_handler),
+    )
+    assert report["rows_attempted"] == 2
+    assert calls == 2
+    assert report["completed_target_rows"] is False
+    assert report["cost"]["measured"] is False
+    assert report["cost"]["estimated_cost_usd"] is None
+    assert report["stopped_reason"] is not None
+    assert "medición de coste" in report["stopped_reason"].lower()

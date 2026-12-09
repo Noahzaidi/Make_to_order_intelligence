@@ -266,3 +266,72 @@ def test_evaluation_refuses_human_edited_run_without_snapshot() -> None:
     edited_pred = _make_pred(5, "P1", "TORNILLO", resolution_origin="human_edit")
     with pytest.raises(ValueError):
         evaluate_run(_make_run([edited_pred]), gt, require_automatic_snapshot=True)
+
+
+def test_multi_sheet_same_row_number_not_double_counted_and_unmatched_sheet_penalized() -> None:
+    gt = GroundTruthDataset(
+        dataset_name="multi_sheet_regression",
+        policy_version="0.1.0-provisional",
+        rules_version="1.0.0",
+        rows=[
+            GroundTruthRow(
+                sheet="SheetA",
+                row_number=5,
+                item="A-1",
+                expected_components=[
+                    GroundTruthComponent(
+                        gt_component_id="GA1",
+                        nombre="TORNILLO",
+                        material="AC",
+                        calidad="8.8",
+                        grupo_calidad="G5",
+                        medida="M12",
+                        longitud="50",
+                        unidad_longitud="mm",
+                        norma="ISO 4017",
+                        acabado="",
+                        cantidad_final=100.0,
+                        expected_status=ComponentStatus.RESUELTA,
+                    )
+                ],
+            ),
+            GroundTruthRow(
+                sheet="SheetB",
+                row_number=5,
+                item="B-1",
+                expected_components=[
+                    GroundTruthComponent(
+                        gt_component_id="GB1",
+                        nombre="TORNILLO",
+                        material="AC",
+                        calidad="8.8",
+                        grupo_calidad="G5",
+                        medida="M12",
+                        longitud="50",
+                        unidad_longitud="mm",
+                        norma="ISO 4017",
+                        acabado="",
+                        cantidad_final=100.0,
+                        expected_status=ComponentStatus.RESUELTA,
+                    )
+                ],
+            ),
+        ],
+    )
+    pred_a = _make_pred(5, "PA1", "TORNILLO")
+    pred_a.sheet = "SheetA"
+    # Extra auto-approved prediction on an unmatched sheet sharing the same row_number=5
+    pred_c = _make_pred(5, "PC_EXTRA", "TORNILLO")
+    pred_c.sheet = "SheetC"
+
+    report = evaluate_run(_make_run([pred_a, pred_c]), gt)
+    # SheetA!5 matches; SheetB!5 is omitted (NOT double-matched against SheetA!5)
+    assert report.row_correct_automation.numerator == 1
+    assert report.row_correct_automation.denominator == 2
+    assert report.omitted_components == 1
+    # SheetC!5 is accounted as an extra component AND a critical false approval
+    assert report.extra_components == 1
+    assert report.approval_precision.numerator == 1
+    assert report.approval_precision.denominator == 2
+    assert report.critical_error_rate.numerator == 1
+    assert report.critical_error_rate.denominator == 2

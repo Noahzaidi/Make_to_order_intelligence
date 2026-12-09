@@ -547,3 +547,390 @@ def test_duplicate_multiplicity_claimed_by_sibling_components_blocked() -> None:
             r.code == ReviewReasonCode.EXTRACTION_UNCERTAIN and r.attribute == "cantidad_final"
             for r in c.review_reasons
         )
+
+
+def test_dimension_digits_cannot_become_multiplicity_multiplier() -> None:
+    from src.normalization import parse_multiplicity_literal
+
+    # Parser rejects embedded dimension/standard/grade/unit strings
+    for bad in ("M20", "DIN 934", "8.8", "20 mm", "2H", "0", "M20x80"):
+        val, _ = parse_multiplicity_literal(bad)
+        assert val is None, f"Esperado rechazo de multiplicidad para '{bad}'"
+    for good, expected in (("2", 2.0), ("W/2", 2.0), ("C/W 2", 2.0), ("dos", 2.0), ("2 tuercas", 2.0)):
+        val, _ = parse_multiplicity_literal(good)
+        assert val == expected
+
+    # End-to-end: bolt containing M20 must NEVER accept '20' as multiplicity (10 -> 200)
+    row = SourceRow(
+        source_id="MULT_M20",
+        row_index=0,
+        sheet="MTO",
+        row_number=12,
+        item="M20-1",
+        descripcion="Tornillo hexagonal acero DIN 933 M20x80 mm, 8.8",
+        material_col="acero",
+        medida_col="M20x80",
+        quantity=10.0,
+        unit="uds",
+    )
+    llm_out = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo hexagonal acero DIN 933 M20x80 mm, 8.8",
+                role="primary",
+                multiplicity_literal="20",
+                multiplicity_column="DESCRIPCION",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo hexagonal")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", "M20x80 mm")],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                ),
+            )
+        ]
+    )
+    _, comps = _run_deterministic(row, llm_out)
+    assert comps[0].cantidad_final is None
+    assert comps[0].status == ComponentStatus.REVISION_MANUAL
+    assert any(
+        r.code == ReviewReasonCode.EXTRACTION_UNCERTAIN and r.attribute == "cantidad_final"
+        for r in comps[0].review_reasons
+    )
+
+    # Also reject standard number immediately before component noun ('DIN 934 tuerca')
+    row_std = SourceRow(
+        source_id="MULT_DIN934",
+        row_index=1,
+        sheet="MTO",
+        row_number=13,
+        item="M20-2",
+        descripcion="DIN 934 tuerca acero M12, calidad 8",
+        material_col="acero",
+        medida_col="M12",
+        quantity=10.0,
+        unit="uds",
+    )
+    llm_std = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="DIN 934 tuerca acero M12, calidad 8",
+                role="primary",
+                multiplicity_literal="934",
+                multiplicity_column="DESCRIPCION",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "tuerca")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 934")],
+                    medida=[_ev("DESCRIPCION", "M12")],
+                    calidad=[_ev("DESCRIPCION", "calidad 8")],
+                ),
+            )
+        ]
+    )
+    _, comps_std = _run_deterministic(row_std, llm_std)
+    assert comps_std[0].cantidad_final is None
+    assert comps_std[0].status == ComponentStatus.REVISION_MANUAL
+
+
+def test_dimension_parsing_preserves_units_and_rejects_partial_or_unsupported_formats() -> None:
+    from src.normalization import parse_longitud_literal, parse_medida_literal
+
+    # M12 x 2" must keep inch unit, never turn into 2 mm
+    assert parse_medida_literal('M12 x 2"') == ("M12", "2", '"', "metric_mxl")
+    # Thread-pitch triple-segment and unsupported units must be rejected (never truncated)
+    assert parse_medida_literal("M12x1.75x60 mm")[0] is None
+    assert parse_medida_literal("M12x50 cm")[0] is None
+    assert parse_longitud_literal("M12x1.75x60 mm")[0] is None
+    assert parse_longitud_literal("50 cm")[0] is None
+
+    # End-to-end 1: M12 x 2" keeps unit '"' (never 'mm')
+    row_in = SourceRow(
+        source_id="DIM_IN",
+        row_index=0,
+        sheet="MTO",
+        row_number=20,
+        item="D1",
+        descripcion='Tornillo acero DIN 933 M12 x 2", 8.8',
+        material_col="acero",
+        medida_col="",
+        quantity=15.0,
+        unit="uds",
+    )
+    llm_in = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span='Tornillo acero DIN 933 M12 x 2", 8.8',
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", 'M12 x 2"')],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                ),
+            )
+        ]
+    )
+    _, comps_in = _run_deterministic(row_in, llm_in)
+    assert comps_in[0].medida == "M12"
+    assert comps_in[0].longitud == "2"
+    assert comps_in[0].unidad_longitud == '"'
+
+    # End-to-end 2: if LLM drops '"' and returns 'M12 x 2', must NOT assume mm from M12 x 2" in source
+    llm_trunc = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span='Tornillo acero DIN 933 M12 x 2", 8.8',
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", "M12 x 2")],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                ),
+            )
+        ]
+    )
+    _, comps_trunc = _run_deterministic(row_in, llm_trunc)
+    assert comps_trunc[0].unidad_longitud is None
+    assert comps_trunc[0].status == ComponentStatus.REVISION_MANUAL
+
+    # End-to-end 3: M12x1.75x60 mm must NOT silently become 1 mm / RESUELTA
+    row_pitch = SourceRow(
+        source_id="DIM_PITCH",
+        row_index=1,
+        sheet="MTO",
+        row_number=21,
+        item="D2",
+        descripcion="Tornillo acero DIN 933 M12x1.75x60 mm, 8.8",
+        material_col="acero",
+        medida_col="M12x1.75x60 mm",
+        quantity=15.0,
+        unit="uds",
+    )
+    llm_pitch = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo acero DIN 933 M12x1.75x60 mm, 8.8",
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", "M12x1.75x60 mm")],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                ),
+            )
+        ]
+    )
+    _, comps_pitch = _run_deterministic(row_pitch, llm_pitch)
+    assert comps_pitch[0].medida is None
+    assert comps_pitch[0].longitud is None
+    assert comps_pitch[0].status == ComponentStatus.REVISION_MANUAL
+    assert any(
+        r.code == ReviewReasonCode.EXTRACTION_UNCERTAIN and r.attribute == "medida"
+        for r in comps_pitch[0].review_reasons
+    )
+
+
+def test_omitted_coating_in_source_blocks_approval_instead_of_approving_uncoated() -> None:
+    # 1. Explicit finish 'zincado' in DESCRIPCION omitted by extractor -> must block
+    row = SourceRow(
+        source_id="FIN_OMIT_1",
+        row_index=0,
+        sheet="MTO",
+        row_number=30,
+        item="F1",
+        descripcion="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, zincado",
+        material_col="acero",
+        medida_col="M12x50",
+        quantity=50.0,
+        unit="uds",
+    )
+    llm_omit = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, zincado",
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo hexagonal")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", "M12 x 50 mm")],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                    acabado=[],  # Omitted!
+                ),
+            )
+        ]
+    )
+    _, comps = _run_deterministic(row, llm_omit)
+    c = comps[0]
+    assert c.acabado is None
+    assert c.status == ComponentStatus.REVISION_MANUAL
+    assert any(
+        r.code == ReviewReasonCode.EXTRACTION_UNCERTAIN and r.attribute == "acabado"
+        for r in c.review_reasons
+    )
+    acabado_trace = next(t for t in c.trace if t.attribute == "acabado")
+    assert acabado_trace.evidence_verified is False
+
+    # 2. Unlisted coating 'PTFE' omitted by extractor -> also blocked
+    row_ptfe = SourceRow(
+        source_id="FIN_OMIT_2",
+        row_index=1,
+        sheet="MTO",
+        row_number=31,
+        item="F2",
+        descripcion="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, PTFE",
+        material_col="acero",
+        medida_col="M12x50",
+        quantity=50.0,
+        unit="uds",
+    )
+    llm_ptfe = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo hexagonal acero DIN 933 M12 x 50 mm, 8.8, PTFE",
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo hexagonal")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", "M12 x 50 mm")],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                ),
+            )
+        ]
+    )
+    _, comps_ptfe = _run_deterministic(row_ptfe, llm_ptfe)
+    assert comps_ptfe[0].acabado is None
+    assert comps_ptfe[0].status == ComponentStatus.REVISION_MANUAL
+
+    # 3. 2-component set where bolt claims 'zincado' and washer genuinely has no coating -> washer keeps ''
+    row_set = SourceRow(
+        source_id="FIN_SET_MIX",
+        row_index=2,
+        sheet="MTO",
+        row_number=32,
+        item="F3",
+        descripcion="Tornillo acero DIN 933 M12 x 50 mm 8.8 zincado + 1 arandela inox DIN 125 M12 A4-70",
+        material_col="",
+        medida_col="",
+        quantity=20.0,
+        unit="uds",
+    )
+    llm_set = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo acero DIN 933 M12 x 50 mm 8.8 zincado",
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[_ev("DESCRIPCION", "M12 x 50 mm")],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                    acabado=[_ev("DESCRIPCION", "zincado")],
+                ),
+            ),
+            LLMRawComponent(
+                component_span="1 arandela inox DIN 125 M12 A4-70",
+                role="secondary",
+                multiplicity_literal="1",
+                multiplicity_column="DESCRIPCION",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "arandela")],
+                    material=[_ev("DESCRIPCION", "inox")],
+                    norma=[_ev("DESCRIPCION", "DIN 125")],
+                    medida=[_ev("DESCRIPCION", "M12")],
+                    calidad=[_ev("DESCRIPCION", "A4-70")],
+                ),
+            ),
+        ]
+    )
+    _, comps_set = _run_deterministic(row_set, llm_set)
+    assert comps_set[0].acabado == "CINCADO" and comps_set[0].status == ComponentStatus.RESUELTA
+    assert comps_set[1].acabado == "" and comps_set[1].status == ComponentStatus.RESUELTA
+
+
+def test_conflicting_embedded_lengths_trigger_conflict_and_block_approval() -> None:
+    row = SourceRow(
+        source_id="LEN_CONF_1",
+        row_index=0,
+        sheet="MTO",
+        row_number=40,
+        item="L1",
+        descripcion="Tornillo acero DIN 933 M12x50 mm, 8.8",
+        material_col="acero",
+        medida_col="M12x60 mm",
+        quantity=25.0,
+        unit="uds",
+    )
+    llm_conf = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo acero DIN 933 M12x50 mm, 8.8",
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[
+                        _ev("DESCRIPCION", "M12x50 mm"),
+                        _ev("MEDIDA", "M12x60 mm", scope="row"),
+                    ],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                ),
+            )
+        ]
+    )
+    _, comps = _run_deterministic(row, llm_conf)
+    assert comps[0].medida == "M12"
+    assert comps[0].longitud is None
+    assert comps[0].status == ComponentStatus.REVISION_MANUAL
+    assert any(
+        r.code == ReviewReasonCode.CONFLICTING_EVIDENCE and r.attribute == "longitud"
+        for r in comps[0].review_reasons
+    )
+
+    # Also test conflicting embedded length units (50 mm vs 50")
+    row_unit_conf = SourceRow(
+        source_id="LEN_CONF_2",
+        row_index=1,
+        sheet="MTO",
+        row_number=41,
+        item="L2",
+        descripcion="Tornillo acero DIN 933 M12x50 mm, 8.8",
+        material_col="acero",
+        medida_col='M12x50"',
+        quantity=25.0,
+        unit="uds",
+    )
+    llm_unit_conf = LLMRowExtraction(
+        components=[
+            LLMRawComponent(
+                component_span="Tornillo acero DIN 933 M12x50 mm, 8.8",
+                role="primary",
+                attributes=LLMRawAttributes(
+                    nombre=[_ev("DESCRIPCION", "Tornillo")],
+                    material=[_ev("DESCRIPCION", "acero")],
+                    norma=[_ev("DESCRIPCION", "DIN 933")],
+                    medida=[
+                        _ev("DESCRIPCION", "M12x50 mm"),
+                        _ev("MEDIDA", 'M12x50"', scope="row"),
+                    ],
+                    calidad=[_ev("DESCRIPCION", "8.8")],
+                ),
+            )
+        ]
+    )
+    _, comps_u = _run_deterministic(row_unit_conf, llm_unit_conf)
+    assert comps_u[0].longitud is None
+    assert comps_u[0].unidad_longitud is None
+    assert comps_u[0].status == ComponentStatus.REVISION_MANUAL
+    assert any(
+        r.code == ReviewReasonCode.CONFLICTING_EVIDENCE and r.attribute == "longitud"
+        for r in comps_u[0].review_reasons
+    )

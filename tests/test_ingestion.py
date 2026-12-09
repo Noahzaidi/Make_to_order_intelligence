@@ -75,3 +75,91 @@ def test_missing_essential_column_raises_actionable_error() -> None:
         ingest_excel(data)
     msg = str(exc_info.value)
     assert "CANT." in msg or "UD" in msg
+
+
+def _rewrite_sheet1_xml(xlsx_bytes: bytes, replacer) -> bytes:
+    import zipfile
+
+    in_buf = io.BytesIO(xlsx_bytes)
+    out_buf = io.BytesIO()
+    changed = False
+    with zipfile.ZipFile(in_buf, "r") as zin, zipfile.ZipFile(
+        out_buf, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
+        for item in zin.infolist():
+            content = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                old_xml = content.decode("utf-8")
+                new_xml = replacer(old_xml)
+                assert new_xml != old_xml, "XML rewrite had no effect"
+                changed = True
+                content = new_xml.encode("utf-8")
+            zout.writestr(item, content)
+    assert changed
+    return out_buf.getvalue()
+
+
+def test_huge_declared_dimension_rejected_before_allocation() -> None:
+    import re
+
+    base = _make_xlsx_bytes(
+        [
+            ["ITEM", "DESCRIPCION", "CANT.", "UD"],
+            ["1", "Tornillo DIN 933 M10x40", 10, "uds"],
+        ]
+    )
+    # 1,048,576 x 16,384 = 17.18 billion declared cells inside a ~5 KB workbook
+    bomb = _rewrite_sheet1_xml(
+        base,
+        lambda xml: re.sub(r"<dimension\b[^>]*/>", '<dimension ref="A1:XFD1048576" />', xml),
+    )
+    assert len(bomb) < 10_000
+    with pytest.raises(IngestionError) as exc_info:
+        ingest_excel(bomb)
+    assert "límite máximo" in str(exc_info.value).lower()
+
+
+def test_missing_dimension_enforces_row_col_cell_and_sparse_far_cell_limits() -> None:
+    import re
+
+    base = _make_xlsx_bytes(
+        [
+            ["ITEM", "DESCRIPCION", "MATERIAL", "MEDIDA", "CANT.", "UD"],
+            ["1", "Tornillo DIN 933 M10x40", "acero", "M10x40", 10, "uds"],
+            ["2", "Tornillo DIN 933 M12x50", "acero", "M12x50", 20, "uds"],
+            ["3", "Tornillo DIN 933 M14x60", "acero", "M14x60", 30, "uds"],
+            ["4", "Tornillo DIN 933 M16x70", "acero", "M16x70", 40, "uds"],
+        ]
+    )
+    no_dim = _rewrite_sheet1_xml(
+        base,
+        lambda xml: re.sub(r"<dimension\b[^>]*/>", "", xml),
+    )
+    # Verify <dimension> was truly stripped (ws.max_row is None in read_only mode)
+    wb_check = openpyxl.load_workbook(io.BytesIO(no_dim), read_only=True)
+    assert wb_check.active.max_row is None
+    wb_check.close()
+
+    # Normal limits succeed
+    ok = ingest_excel(no_dim)
+    assert len(ok.rows) == 4
+    # Row limit enforced without <dimension>
+    with pytest.raises(IngestionError, match="filas"):
+        ingest_excel(no_dim, max_rows=3)
+    # Column limit enforced without <dimension>
+    with pytest.raises(IngestionError, match="columnas"):
+        ingest_excel(no_dim, max_cols=4)
+    # Cell-count limit enforced without <dimension>
+    with pytest.raises(IngestionError, match="celdas"):
+        ingest_excel(no_dim, max_cells=12)
+
+    # Sparse workbook without <dimension> placing a single far-away cell at XFD1048576
+    sparse_far = _rewrite_sheet1_xml(
+        no_dim,
+        lambda xml: xml.replace(
+            "</sheetData>",
+            '<row r="1048576"><c r="XFD1048576"><v>1</v></c></row></sheetData>',
+        ),
+    )
+    with pytest.raises(IngestionError, match="filas"):
+        ingest_excel(sparse_far)
